@@ -3,6 +3,7 @@ module ella.to/bitchat
 go 1.27.4
 
 require (
+	github.com/coder/websocket v1.8.15
 	golang.org/x/crypto v0.59.0
 	tinygo.org/x/bluetooth v0.17.0
 )
