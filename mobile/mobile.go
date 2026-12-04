@@ -14,7 +14,8 @@
 //     Objective-C driver compiled into the framework.
 //   - Android: implement Driver in Kotlin (see platform/android) and call
 //     UseDriver(driver).
-//   - Any platform: UseLAN() adds the UDP multicast transport.
+//   - Any platform: UseLAN() adds the UDP multicast transport and
+//     UseRelay(url) connects to an internet relay (cmd/bitchat-relay).
 package mobile
 
 import (
@@ -27,6 +28,7 @@ import (
 	"ella.to/bitchat/transport"
 	"ella.to/bitchat/transport/ble"
 	"ella.to/bitchat/transport/udp"
+	"ella.to/bitchat/transport/ws"
 )
 
 // ServiceUUID and CharacteristicUUID are the GATT identifiers native
@@ -75,6 +77,27 @@ type Listener interface {
 	OnData(peerID string, data []byte)
 	OnSendFailed(peerID, messageID, reason string)
 	OnLink(transport, link string, up bool)
+	OnChannelMessage(channel, messageID, peerID, nickname, text string, timestampMs int64, verified bool)
+	OnGroupMessage(groupID, messageID, peerID, nickname, text string, timestampMs int64, verified bool)
+	// OnGroupEvent reports kind "joined", "updated" or "removed".
+	OnGroupEvent(groupID, kind, name string)
+	// OnVoiceFrame delivers one encoded audio frame; seq orders packets and
+	// index orders frames within a packet.
+	OnVoiceFrame(burstID, peerID, nickname string, seq, index, codec int, frame []byte, isPrivate bool)
+	OnVoiceEnd(burstID, peerID string, verified, isPrivate bool)
+}
+
+// Options configures NewNodeWithOptions.
+type Options struct {
+	Nickname string
+	// Privacy enables rotating addresses and identity-free presence.
+	Privacy bool
+	// Courier stores messages for offline peers (always-on devices).
+	Courier bool
+	// DisableMessageSigning saves 3.3 KB per public message.
+	DisableMessageSigning bool
+	// AnnounceIntervalSeconds (0 = default 30).
+	AnnounceIntervalSeconds int
 }
 
 // NewIdentitySeed returns a fresh 32-byte identity seed. Store it in the
@@ -94,11 +117,26 @@ type Node struct {
 
 // NewNode creates a node from a 32-byte identity seed.
 func NewNode(seed []byte, nickname string) (*Node, error) {
+	return NewNodeWithOptions(seed, &Options{Nickname: nickname})
+}
+
+// NewNodeWithOptions creates a node with options.
+func NewNodeWithOptions(seed []byte, o *Options) (*Node, error) {
+	if o == nil {
+		o = &Options{}
+	}
 	id, err := identity.FromSeed(seed)
 	if err != nil {
 		return nil, err
 	}
-	n, err := bitchat.New(bitchat.Config{Identity: id, Nickname: nickname})
+	n, err := bitchat.New(bitchat.Config{
+		Identity:              id,
+		Nickname:              o.Nickname,
+		Privacy:               o.Privacy,
+		Courier:               o.Courier,
+		DisableMessageSigning: o.DisableMessageSigning,
+		AnnounceInterval:      time.Duration(o.AnnounceIntervalSeconds) * time.Second,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -138,6 +176,12 @@ func (m *Node) UseLAN(group string) error {
 	return m.n.AddTransport(t)
 }
 
+// UseRelay connects to an internet relay (ws:// or wss:// URL); it
+// reconnects automatically. Can be called more than once.
+func (m *Node) UseRelay(url string) error {
+	return m.n.AddTransport(ws.NewClient(url, ws.ClientConfig{}))
+}
+
 // Start starts the node and begins delivering events to l.
 func (m *Node) Start(l Listener) error {
 	if l == nil {
@@ -152,6 +196,10 @@ func (m *Node) Start(l Listener) error {
 
 // Stop sends a signed leave and shuts the node down.
 func (m *Node) Stop() error { return m.n.Close() }
+
+// Address returns the current wire address (differs from PeerID in
+// privacy mode).
+func (m *Node) Address() string { return m.n.Address().String() }
 
 // PeerID returns this node's peer ID (hex).
 func (m *Node) PeerID() string { return m.n.ID().String() }
@@ -270,6 +318,22 @@ func dispatch(evs <-chan bitchat.Event, l Listener) {
 			l.OnSendFailed(e.PeerID.String(), e.MessageID, e.Reason)
 		case bitchat.LinkChanged:
 			l.OnLink(e.Transport, e.Link, e.Up)
+		case bitchat.ChannelMessage:
+			l.OnChannelMessage(e.Channel, e.ID, e.From.String(), e.Nickname, e.Text, ms(e.Timestamp), e.Verified)
+		case bitchat.GroupMessage:
+			l.OnGroupMessage(e.GroupID.String(), e.ID, e.From.String(), e.Nickname, e.Text, ms(e.Timestamp), e.Verified)
+		case bitchat.GroupJoined:
+			l.OnGroupEvent(e.Group.ID.String(), "joined", e.Group.Name)
+		case bitchat.GroupUpdated:
+			l.OnGroupEvent(e.Group.ID.String(), "updated", e.Group.Name)
+		case bitchat.GroupRemoved:
+			l.OnGroupEvent(e.GroupID.String(), "removed", "")
+		case bitchat.VoiceFrame:
+			for i, f := range e.Frames {
+				l.OnVoiceFrame(e.BurstID, e.From.String(), e.Nickname, int(e.Seq), i, int(e.Codec), f, e.Private)
+			}
+		case bitchat.VoiceEnd:
+			l.OnVoiceEnd(e.BurstID, e.From.String(), e.Verified, e.Private)
 		}
 	}
 }
