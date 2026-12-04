@@ -1,15 +1,23 @@
 // Command bitchat is a terminal client for the bitchat-pq mesh.
 //
-//	bitchat -nick ali              # Bluetooth LE (macOS, Linux, Windows)
-//	bitchat -nick ali -ble=false -lan   # LAN multicast only (no Bluetooth)
+//	bitchat -nick ali                                  # Bluetooth LE (macOS, Linux, Windows)
+//	bitchat -nick ali -ble=false -lan                  # LAN multicast only
+//	bitchat -nick ali -relay wss://relay.example/ws    # plus an internet relay
+//	bitchat -nick ali -privacy                         # rotating addresses
 //
 // Type a line to broadcast it. Commands:
 //
-//	/msg <peer> <text>   end-to-end encrypted private message
-//	/peers               list known peers
-//	/connect <peer>      establish a post-quantum session
-//	/nick <name>         change nickname
-//	/whoami              show your peer ID and fingerprint
+//	/msg <peer> <text>          end-to-end encrypted private message
+//	/peers                      list known peers
+//	/connect <peer>             establish a post-quantum session
+//	/join <channel>             join a channel ("general", "geo:dr5ru", "*")
+//	/geo <lat> <lon> [level]    join the location channel around a position
+//	/c <channel> <text>         post to a channel
+//	/gcreate <name> <peer...>   create a private group
+//	/groups                     list groups
+//	/g <group> <text>           message a group (group = name or ID prefix)
+//	/nick <name>                change nickname
+//	/whoami                     show your peer ID and fingerprint
 //	/quit
 //
 // <peer> is a peer ID, an ID prefix, or a nickname.
@@ -24,22 +32,33 @@ import (
 	"os/signal"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"ella.to/bitchat"
 	"ella.to/bitchat/identity"
+	"ella.to/bitchat/protocol"
 	"ella.to/bitchat/transport"
 	"ella.to/bitchat/transport/ble"
 	"ella.to/bitchat/transport/udp"
+	"ella.to/bitchat/transport/ws"
 )
+
+type listFlag []string
+
+func (l *listFlag) String() string     { return strings.Join(*l, ",") }
+func (l *listFlag) Set(v string) error { *l = append(*l, v); return nil }
 
 func main() {
 	defaultID := "bitchat.id"
 	if dir, err := os.UserConfigDir(); err == nil {
 		defaultID = filepath.Join(dir, "bitchat-pq", "identity")
 	}
+	var relays listFlag
+	flag.Var(&relays, "relay", "internet relay WebSocket URL (repeatable)")
 	var (
+		privacy  = flag.Bool("privacy", false, "privacy mode: rotating addresses, identity-free presence")
 		nick     = flag.String("nick", "", "nickname")
 		idPath   = flag.String("id", defaultID, "identity file (created if missing)")
 		useBLE   = flag.Bool("ble", true, "use Bluetooth LE")
@@ -78,6 +97,9 @@ func main() {
 		}
 		ts = append(ts, u)
 	}
+	for _, r := range relays {
+		ts = append(ts, ws.NewClient(r, ws.ClientConfig{}))
+	}
 	if len(ts) == 0 {
 		fatal("no transport enabled")
 	}
@@ -88,6 +110,7 @@ func main() {
 		Transports:            ts,
 		AnnounceInterval:      *announce,
 		DisableMessageSigning: *unsigned,
+		Privacy:               *privacy,
 		Logger:                logger,
 	})
 	if err != nil {
@@ -127,7 +150,63 @@ func main() {
 			node.Close()
 			return
 		case "/help":
-			fmt.Println("/msg <peer> <text> | /peers | /connect <peer> | /nick <name> | /whoami | /quit")
+			fmt.Println("/msg <peer> <text> | /peers | /connect <peer> | /join <chan> | /geo <lat> <lon> [level] | /c <chan> <text>")
+			fmt.Println("/gcreate <name> <peer...> | /groups | /g <group> <text> | /nick <name> | /whoami | /quit")
+		case "/join":
+			if err := node.JoinChannel(strings.Fields(rest)...); err != nil {
+				fmt.Println("! ", err)
+			}
+		case "/geo":
+			f := strings.Fields(rest)
+			if len(f) < 2 {
+				fmt.Println("! usage: /geo <lat> <lon> [level 2-7]")
+				continue
+			}
+			lat, _ := strconv.ParseFloat(f[0], 64)
+			lon, _ := strconv.ParseFloat(f[1], 64)
+			level := 6
+			if len(f) > 2 {
+				level, _ = strconv.Atoi(f[2])
+			}
+			chans := bitchat.NearbyChannels(lat, lon, level)
+			node.JoinChannel(chans...)
+			fmt.Println("joined", chans[0], "and its 8 neighbours")
+		case "/c":
+			ch, text, _ := strings.Cut(strings.TrimSpace(rest), " ")
+			if err := node.SendChannel(ch, text); err != nil {
+				fmt.Println("! ", err)
+			}
+		case "/gcreate":
+			f := strings.Fields(rest)
+			if len(f) < 2 {
+				fmt.Println("! usage: /gcreate <name> <peer...>")
+				continue
+			}
+			var members []bitchat.PeerID
+			for _, w := range f[1:] {
+				if p, ok := resolve(node, w); ok {
+					members = append(members, p)
+				}
+			}
+			gid, err := node.CreateGroup(f[0], members...)
+			if err != nil {
+				fmt.Println("! ", err)
+				continue
+			}
+			fmt.Println("created group", f[0], gid)
+		case "/groups":
+			for _, g := range node.Groups() {
+				fmt.Printf("  %s  %-16s members=%d epoch=%d\n", g.ID, g.Name, len(g.Members), g.Epoch)
+			}
+		case "/g":
+			who, text, _ := strings.Cut(strings.TrimSpace(rest), " ")
+			gid, ok := resolveGroup(node, who)
+			if !ok {
+				continue
+			}
+			if _, err := node.SendGroup(gid, text); err != nil {
+				fmt.Println("! ", err)
+			}
 		case "/whoami":
 			fmt.Printf("id=%s nick=%s\nfingerprint %s\n", node.ID(), node.Nickname(), node.Fingerprint())
 		case "/nick":
@@ -179,6 +258,16 @@ func resolve(n *bitchat.Node, s string) (bitchat.PeerID, bool) {
 	return bitchat.PeerID{}, false
 }
 
+func resolveGroup(n *bitchat.Node, s string) (bitchat.GroupID, bool) {
+	for _, g := range n.Groups() {
+		if strings.EqualFold(g.Name, s) || strings.HasPrefix(g.ID.String(), strings.ToLower(s)) {
+			return g.ID, true
+		}
+	}
+	fmt.Println("! no such group:", s)
+	return bitchat.GroupID{}, false
+}
+
 func listPeers(n *bitchat.Node) {
 	ps := n.Peers()
 	sort.Slice(ps, func(i, j int) bool { return ps[i].Nickname < ps[j].Nickname })
@@ -196,8 +285,24 @@ func listPeers(n *bitchat.Node) {
 		if p.HasSession {
 			state += ",pq-session"
 		}
-		fmt.Printf("  %s  %-16s %-28s fp=%s…\n", p.ID, p.Nickname, state, p.Fingerprint[:16])
+		if p.Capabilities&protocol.CapRelay != 0 {
+			state += ",relay"
+		}
+		fp := "anonymous"
+		if len(p.Fingerprint) >= 16 {
+			fp = p.Fingerprint[:16] + "…"
+		}
+		fmt.Printf("  %s  %-16s %-34s fp=%s\n", p.ID, p.Nickname, state, fp)
 	}
+}
+
+// who returns a display name, falling back to the peer ID before the
+// peer's nickname is known.
+func who(nick string, id bitchat.PeerID) string {
+	if nick != "" {
+		return nick
+	}
+	return id.String()[:8]
 }
 
 func printEvents(n *bitchat.Node) {
@@ -215,9 +320,21 @@ func printEvents(n *bitchat.Node) {
 			if !e.Verified {
 				mark = " (unverified)"
 			}
-			fmt.Printf("[%s] <%s>%s %s\n", ts, e.Nickname, mark, e.Text)
+			fmt.Printf("[%s] <%s>%s %s\n", ts, who(e.Nickname, e.From), mark, e.Text)
 		case bitchat.PrivateMessage:
-			fmt.Printf("[%s] [private] <%s> %s\n", ts, e.Nickname, e.Text)
+			via := ""
+			if e.ViaCourier {
+				via = " (delivered by courier)"
+			}
+			fmt.Printf("[%s] [private] <%s>%s %s\n", ts, who(e.Nickname, e.From), via, e.Text)
+		case bitchat.ChannelMessage:
+			fmt.Printf("[%s] [#%s] <%s> %s\n", ts, e.Channel, who(e.Nickname, e.From), e.Text)
+		case bitchat.GroupMessage:
+			fmt.Printf("[%s] [group %s] <%s> %s\n", ts, e.GroupID.String()[:8], who(e.Nickname, e.From), e.Text)
+		case bitchat.GroupJoined:
+			fmt.Printf("[%s] * joined group %q (%s)\n", ts, e.Group.Name, e.Group.ID.String()[:8])
+		case bitchat.GroupRemoved:
+			fmt.Printf("[%s] * removed from group %s\n", ts, e.GroupID.String()[:8])
 		case bitchat.Delivered:
 			fmt.Printf("[%s] ✓ delivered to %s\n", ts, e.PeerID)
 		case bitchat.SessionEstablished:
