@@ -198,6 +198,7 @@ type Node struct {
 	links    map[linkKey]*link
 	peers    map[PeerID]*peer
 	sessions map[PeerID]*session
+	groups   map[GroupID]*group
 	started  bool
 	closed   bool
 	nextAnn  time.Time
@@ -268,6 +269,7 @@ func New(cfg Config) (*Node, error) {
 		sessions:        map[PeerID]*session{},
 		lastIntro:       map[linkKey]time.Time{},
 		aliases:         map[PeerID]PeerID{},
+		groups:          map[GroupID]*group{},
 		routedAcks:      map[string]*routedSend{},
 		routeSuppressed: map[PeerID]time.Time{},
 		transports:      append([]transport.Transport(nil), cfg.Transports...),

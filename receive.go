@@ -110,6 +110,10 @@ func (n *Node) handle(pkt *protocol.Packet, ingress linkKey, outerTTL uint8, fra
 		n.handleRequestSync(pkt, ingress)
 	case protocol.TypeCourierEnvelope:
 		n.handleCourier(pkt, frame)
+	case protocol.TypeGroupMessage:
+		if pkt.IsBroadcast() {
+			n.handleGroupMessage(pkt, frame)
+		}
 	case protocol.TypeNoiseHandshake:
 		if n.isForMe(pkt) {
 			n.handleHandshake(pkt)

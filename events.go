@@ -100,6 +100,30 @@ type LinkChanged struct {
 	Up        bool
 }
 
+// GroupJoined is emitted when this node creates or is invited to a group.
+type GroupJoined struct{ Group GroupInfo }
+
+// GroupUpdated is emitted when a group's roster or key changes.
+type GroupUpdated struct{ Group GroupInfo }
+
+// GroupRemoved is emitted when the creator removes this node from a group.
+type GroupRemoved struct{ GroupID GroupID }
+
+// GroupMessage is a message in a private group.
+type GroupMessage struct {
+	GroupID   GroupID
+	ID        string
+	From      PeerID
+	Nickname  string
+	Text      string
+	Timestamp time.Time
+	Verified  bool // carried a valid ML-DSA signature
+}
+
+func (GroupJoined) isEvent()        {}
+func (GroupUpdated) isEvent()       {}
+func (GroupRemoved) isEvent()       {}
+func (GroupMessage) isEvent()       {}
 func (PeerJoined) isEvent()         {}
 func (PeerUpdated) isEvent()        {}
 func (PeerLeft) isEvent()           {}
