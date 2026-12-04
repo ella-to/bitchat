@@ -91,6 +91,7 @@ func TestMeshOverBLETransport(t *testing.T) {
 	pairRadios(drivers["B"], drivers["C"], "p:C", "c:B", 182) // typical iOS MTU
 
 	waitPeer(t, nodes["A"], nodes["C"].ID())
+	waitPeer(t, nodes["C"], nodes["A"].ID()) // C needs A's key to verify
 	nodes["A"].SendPublic("over ble")
 	waitFor(t, nodes["C"], 10*time.Second, func(m PublicMessage) bool { return m.Text == "over ble" && m.Verified })
 	if _, err := nodes["C"].SendPrivate(nodes["A"].ID(), "pq over ble"); err != nil {
