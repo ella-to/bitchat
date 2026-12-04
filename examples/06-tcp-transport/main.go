@@ -1,15 +1,14 @@
 // Write your own transport. This one runs the mesh over TCP connections
 // (e.g. to bridge two BLE islands over the internet, or over Wi-Fi Direct).
-//
 // A transport only does three things:
 //
-//   - report links (LinkUp / LinkDown)
+//	LinkUp / LinkDown   report neighbours
+//	Frame               deliver complete frames
+//	Send                send a frame on a link
 //
-//   - deliver complete frames (Frame)
+// Run:
 //
-//   - send a frame on a link (Send)
-//
-//     go run ./examples/06-tcp-transport
+//	go run ./examples/06-tcp-transport
 package main
 
 import (
