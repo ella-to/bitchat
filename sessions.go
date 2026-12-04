@@ -16,10 +16,11 @@ const (
 	rehandshakeInterval   = 10 * time.Second
 )
 
-// session tracks the post-quantum session state with one peer.
+// session tracks the post-quantum session state with one identity.
 type session struct {
 	hs       *noise.Handshake
 	hsStart  time.Time
+	hsAddr   PeerID // wire address the running handshake talks to
 	sess     *noise.Session
 	pending  []pendingPayload
 	attempts int
@@ -33,8 +34,8 @@ type pendingPayload struct {
 	msgID string
 }
 
-// prologue binds the routing identities of both parties into the
-// handshake transcript so a relay cannot splice handshakes between peers.
+// prologue binds the wire addresses of both parties into the handshake
+// transcript so a relay cannot splice handshakes between peers.
 func prologue(initiator, responder PeerID) []byte {
 	p := make([]byte, 0, 13+2*protocol.PeerIDSize)
 	p = append(p, "bitchat-pq/v1"...)
@@ -42,7 +43,8 @@ func prologue(initiator, responder PeerID) []byte {
 	return append(p, responder[:]...)
 }
 
-// associatedData binds sender and recipient IDs to every transport message.
+// associatedData binds the sender and recipient addresses to every
+// transport message.
 func associatedData(from, to PeerID) []byte {
 	ad := make([]byte, 0, 2*protocol.PeerIDSize)
 	ad = append(ad, from[:]...)
@@ -58,8 +60,8 @@ func (n *Node) sessionLocked(id PeerID) *session {
 	return s
 }
 
-// sendEncrypted encrypts and sends a payload, queueing it until a session
-// is established if necessary.
+// sendEncrypted encrypts and sends a payload to identity to, queueing it
+// until a session is established if necessary.
 func (n *Node) sendEncrypted(to PeerID, t protocol.NoisePayloadType, data []byte, msgID string) error {
 	if to == n.me {
 		return errors.New("bitchat: cannot send to self")
@@ -69,11 +71,20 @@ func (n *Node) sendEncrypted(to PeerID, t protocol.NoisePayloadType, data []byte
 		n.mu.Unlock()
 		return errors.New("bitchat: node closed")
 	}
+	if n.shouldUseCourierLocked(to, t) {
+		outs, err := n.courierDepositLocked(to, t, data)
+		n.mu.Unlock()
+		n.transmit(outs)
+		return err
+	}
 	s := n.sessionLocked(to)
 	var outs []outFrame
 	var err error
 	if s.sess != nil {
 		outs, err = n.encryptedFramesLocked(to, s.sess, t, data)
+		if time.Since(s.sess.Created()) > n.cfg.SessionMaxAge {
+			outs = append(outs, n.ensureHandshakeLocked(to, s)...) // refresh keys, keep old session meanwhile
+		}
 	} else {
 		if len(s.pending) >= maxPendingPerPeer {
 			n.mu.Unlock()
@@ -88,17 +99,20 @@ func (n *Node) sendEncrypted(to PeerID, t protocol.NoisePayloadType, data []byte
 }
 
 func (n *Node) encryptedFramesLocked(to PeerID, sess *noise.Session, t protocol.NoisePayloadType, data []byte) ([]outFrame, error) {
-	ct, err := sess.Encrypt(associatedData(n.me, to), protocol.EncodeNoisePayload(t, data))
+	wire := n.addressOfLocked(to)
+	ct, err := sess.Encrypt(associatedData(n.curAddr(), wire), protocol.EncodeNoisePayload(t, data))
 	if err != nil {
 		return nil, err
 	}
-	pkt, err := n.newPacket(protocol.TypeNoiseEncrypted, &to, ct, false)
+	pkt, err := n.newPacket(protocol.TypeNoiseEncrypted, &wire, ct, false)
 	if err != nil {
 		return nil, err
 	}
-	return n.framesLocked(pkt)
+	return n.directedFramesLocked(pkt, to, t == protocol.NoisePrivateMessage || t == protocol.NoisePrivateFile)
 }
 
+// framesLocked encodes pkt and routes it (flooding, or straight to a
+// direct neighbour).
 func (n *Node) framesLocked(pkt *protocol.Packet) ([]outFrame, error) {
 	frames, err := n.encodeOwn(pkt)
 	if err != nil {
@@ -111,26 +125,35 @@ func (n *Node) framesLocked(pkt *protocol.Packet) ([]outFrame, error) {
 	return outs, nil
 }
 
-func (n *Node) handshakeFramesLocked(to PeerID, step uint8, msg []byte) []outFrame {
+func (n *Node) handshakeFramesLocked(to PeerID, wire PeerID, step uint8, msg []byte, firstAttempt bool) []outFrame {
 	hm := protocol.HandshakeMessage{Step: step, Data: msg}
-	pkt, err := n.newPacket(protocol.TypeNoiseHandshake, &to, hm.Encode(), false)
+	pkt, err := n.newPacket(protocol.TypeNoiseHandshake, &wire, hm.Encode(), false)
 	if err != nil {
 		return nil
 	}
-	outs, err := n.framesLocked(pkt)
+	var outs []outFrame
+	if firstAttempt {
+		outs, err = n.directedFramesLocked(pkt, to, false)
+	} else {
+		outs, err = n.framesLocked(pkt) // retries always flood
+	}
 	if err != nil {
 		n.log.Debug("handshake encode failed", "err", err)
 	}
 	return outs
 }
 
-// ensureSessionLocked starts a handshake with to unless a session exists
-// or a handshake is already running.
+// ensureSessionLocked starts a handshake with identity to unless a session
+// exists or a handshake is already running.
 func (n *Node) ensureSessionLocked(to PeerID) []outFrame {
 	s := n.sessionLocked(to)
 	if s.sess != nil {
 		return nil
 	}
+	return n.ensureHandshakeLocked(to, s)
+}
+
+func (n *Node) ensureHandshakeLocked(to PeerID, s *session) []outFrame {
 	if s.hs != nil && time.Since(s.hsStart) < n.cfg.HandshakeTimeout {
 		return nil
 	}
@@ -138,16 +161,35 @@ func (n *Node) ensureSessionLocked(to PeerID) []outFrame {
 }
 
 func (n *Node) startHandshakeLocked(to PeerID, s *session) []outFrame {
-	hs := noise.NewInitiator(n.id, prologue(n.me, to))
+	wire := n.addressOfLocked(to)
+	hs := noise.NewInitiator(n.id, prologue(n.curAddr(), wire))
 	msg, err := hs.WriteMessage(nil)
 	if err != nil {
 		n.log.Debug("handshake init failed", "err", err)
 		return nil
 	}
-	s.hs, s.hsStart = hs, time.Now()
+	s.hs, s.hsStart, s.hsAddr = hs, time.Now(), wire
 	s.attempts++
 	n.log.Debug("handshake start", "peer", to, "attempt", s.attempts)
-	return n.handshakeFramesLocked(to, 1, msg)
+	return n.handshakeFramesLocked(to, wire, 1, msg, s.attempts == 1)
+}
+
+// authenticateLocked checks that the identity proven in a handshake may
+// speak for wire address from, binding the address to the identity if it
+// was unknown (privacy-mode peers). It returns the identity key the session
+// must live under.
+func (n *Node) authenticateLocked(from PeerID, proven PeerID) (PeerID, bool) {
+	if from == proven {
+		return proven, true
+	}
+	if id, ok := n.aliases[from]; ok {
+		return id, id == proven
+	}
+	if p := n.peers[from]; p != nil && p.pub != nil {
+		return from, false // a known stable identity lives at this address
+	}
+	n.bindAliasLocked(from, proven)
+	return proven, true
 }
 
 func (n *Node) handleHandshake(pkt *protocol.Packet) {
@@ -156,22 +198,44 @@ func (n *Node) handleHandshake(pkt *protocol.Packet) {
 		return
 	}
 	from := pkt.Sender
+	local := *pkt.Recipient // the address the peer used for us
 	now := time.Now()
 
 	n.mu.Lock()
-	s := n.sessionLocked(from)
+	key := n.resolveLocked(from)
+	s := n.sessionLocked(key)
 	var outs []outFrame
 	var established *SessionEstablished
 	fail := func(stage string, err error) {
 		n.log.Debug("handshake failed", "peer", from, "stage", stage, "err", err)
 		s.hs = nil
 	}
+	// rebind moves the session to the authenticated identity.
+	rebind := func(proven PeerID) bool {
+		id, ok := n.authenticateLocked(from, proven)
+		if !ok {
+			fail("identity", errors.New("handshake identity does not match address"))
+			return false
+		}
+		if id != key {
+			if old := n.sessions[id]; old != nil {
+				s.pending = append(old.pending, s.pending...)
+				if s.sess == nil {
+					s.sess = old.sess
+				}
+			}
+			n.sessions[id] = s
+			delete(n.sessions, key)
+			key = id
+		}
+		return true
+	}
 
 	switch hm.Step {
 	case 1:
 		if s.hs != nil && s.hs.Initiator() && s.hs.NextStep() == 2 && now.Sub(s.hsStart) < n.cfg.HandshakeTimeout {
-			// Simultaneous open: the lower peer ID stays initiator.
-			if bytes.Compare(n.me[:], from[:]) < 0 {
+			// Simultaneous open: the lower address stays initiator.
+			if bytes.Compare(local[:], from[:]) < 0 {
 				break
 			}
 		}
@@ -179,7 +243,7 @@ func (n *Node) handleHandshake(pkt *protocol.Packet) {
 			break
 		}
 		s.lastResp = now
-		hs := noise.NewResponder(n.id, prologue(from, n.me))
+		hs := noise.NewResponder(n.id, prologue(from, local))
 		if _, err := hs.ReadMessage(hm.Data); err != nil {
 			fail("read1", err)
 			break
@@ -189,8 +253,8 @@ func (n *Node) handleHandshake(pkt *protocol.Packet) {
 			fail("write2", err)
 			break
 		}
-		s.hs, s.hsStart = hs, now
-		outs = n.handshakeFramesLocked(from, 2, out)
+		s.hs, s.hsStart, s.hsAddr = hs, now, from
+		outs = n.handshakeFramesLocked(key, from, 2, out, true)
 
 	case 2:
 		hs := s.hs
@@ -201,8 +265,7 @@ func (n *Node) handleHandshake(pkt *protocol.Packet) {
 			fail("read2", err)
 			break
 		}
-		if hs.RemoteIdentity().PeerID() != from {
-			fail("identity", errors.New("responder identity does not match peer id"))
+		if !rebind(hs.RemoteIdentity().PeerID()) {
 			break
 		}
 		out, err := hs.WriteMessage(nil)
@@ -210,7 +273,7 @@ func (n *Node) handleHandshake(pkt *protocol.Packet) {
 			fail("write3", err)
 			break
 		}
-		outs = n.handshakeFramesLocked(from, 3, out)
+		outs = n.handshakeFramesLocked(key, from, 3, out, true)
 
 	case 3:
 		hs := s.hs
@@ -221,8 +284,7 @@ func (n *Node) handleHandshake(pkt *protocol.Packet) {
 			fail("read3", err)
 			break
 		}
-		if hs.RemoteIdentity().PeerID() != from {
-			fail("identity", errors.New("initiator identity does not match peer id"))
+		if !rebind(hs.RemoteIdentity().PeerID()) {
 			break
 		}
 		out, err := hs.WriteMessage(nil)
@@ -230,8 +292,8 @@ func (n *Node) handleHandshake(pkt *protocol.Packet) {
 			fail("write4", err)
 			break
 		}
-		outs = n.handshakeFramesLocked(from, 4, out)
-		established, outs = n.establishLocked(from, s, outs)
+		outs = n.handshakeFramesLocked(key, from, 4, out, true)
+		established, outs = n.establishLocked(key, s, outs)
 
 	case 4:
 		hs := s.hs
@@ -242,7 +304,7 @@ func (n *Node) handleHandshake(pkt *protocol.Packet) {
 			fail("read4", err)
 			break
 		}
-		established, outs = n.establishLocked(from, s, nil)
+		established, outs = n.establishLocked(key, s, nil)
 	}
 	n.mu.Unlock()
 
@@ -253,38 +315,40 @@ func (n *Node) handleHandshake(pkt *protocol.Packet) {
 }
 
 // establishLocked installs the completed session and flushes the queue.
-func (n *Node) establishLocked(from PeerID, s *session, outs []outFrame) (*SessionEstablished, []outFrame) {
+func (n *Node) establishLocked(id PeerID, s *session, outs []outFrame) (*SessionEstablished, []outFrame) {
 	sess, err := s.hs.Session()
 	if err != nil {
 		s.hs = nil
 		return nil, outs
 	}
+	sess.SetRekeyPolicy(n.cfg.RekeyInterval, n.cfg.RekeyMessages)
 	s.sess, s.hs, s.attempts = sess, nil, 0
 
-	p := n.peers[from]
+	p := n.peers[id]
 	if p == nil {
 		if len(n.peers) >= maxPeers {
 			n.evictPeerLocked()
 		}
-		p = &peer{id: from}
-		n.peers[from] = p
+		p = &peer{id: id}
+		n.peers[id] = p
 	}
 	if p.pub == nil {
 		p.pub = sess.Remote()
 	}
 	p.lastSeen = time.Now()
+	n.onSessionLocked(id, sess)
 
 	for _, q := range s.pending {
-		more, err := n.encryptedFramesLocked(from, sess, q.t, q.data)
+		more, err := n.encryptedFramesLocked(id, sess, q.t, q.data)
 		if err != nil {
 			continue
 		}
 		outs = append(outs, more...)
 	}
 	s.pending = nil
-	n.log.Debug("session established", "peer", from)
+	n.log.Debug("session established", "peer", id)
 	return &SessionEstablished{
-		PeerID:        from,
+		PeerID:        id,
 		Fingerprint:   sess.Remote().FingerprintHex(),
 		HandshakeHash: sess.HandshakeHash(),
 	}, outs
@@ -323,7 +387,7 @@ func (n *Node) expireHandshakesLocked(now time.Time) []outFrame {
 
 // rehandshakeLocked re-initiates a session when the peer sends traffic we
 // cannot decrypt (e.g. we restarted and lost the session). Rate limited.
-func (n *Node) rehandshakeLocked(from PeerID, s *session) []outFrame {
+func (n *Node) rehandshakeLocked(id PeerID, s *session) []outFrame {
 	if time.Since(s.lastRehs) < rehandshakeInterval {
 		return nil
 	}
@@ -331,12 +395,12 @@ func (n *Node) rehandshakeLocked(from PeerID, s *session) []outFrame {
 		return nil
 	}
 	s.lastRehs = time.Now()
-	return n.startHandshakeLocked(from, s)
+	return n.startHandshakeLocked(id, s)
 }
 
 func (n *Node) handleEncrypted(pkt *protocol.Packet) {
-	from := pkt.Sender
 	n.mu.Lock()
+	from := n.resolveLocked(pkt.Sender)
 	s := n.sessionLocked(from)
 	sess := s.sess
 	if sess == nil {
@@ -347,7 +411,7 @@ func (n *Node) handleEncrypted(pkt *protocol.Packet) {
 	}
 	n.mu.Unlock()
 
-	pt, err := sess.Decrypt(associatedData(from, n.me), pkt.Payload)
+	pt, err := sess.Decrypt(associatedData(pkt.Sender, *pkt.Recipient), pkt.Payload)
 	if err != nil {
 		if !errors.Is(err, noise.ErrReplay) {
 			n.mu.Lock()
@@ -364,12 +428,21 @@ func (n *Node) handleEncrypted(pkt *protocol.Packet) {
 	if err != nil {
 		return
 	}
+	n.mu.Lock()
+	if p := n.peers[from]; p != nil {
+		p.lastSeen = time.Now()
+	}
+	n.mu.Unlock()
+	n.handleNoisePayload(from, t, data, time.UnixMilli(int64(pkt.Timestamp)), false)
+}
 
+// handleNoisePayload dispatches a decrypted payload (from a session or a
+// courier envelope).
+func (n *Node) handleNoisePayload(from PeerID, t protocol.NoisePayloadType, data []byte, ts time.Time, viaCourier bool) {
 	n.mu.Lock()
 	nick := ""
 	if p := n.peers[from]; p != nil {
 		nick = p.nickname
-		p.lastSeen = time.Now()
 	}
 	n.mu.Unlock()
 
@@ -379,16 +452,14 @@ func (n *Node) handleEncrypted(pkt *protocol.Packet) {
 		if err != nil {
 			return
 		}
-		n.events.push(PrivateMessage{
-			ID:        m.ID,
-			From:      from,
-			Nickname:  nick,
-			Text:      m.Content,
-			Timestamp: time.UnixMilli(int64(pkt.Timestamp)),
-		})
-		_ = n.sendEncrypted(from, protocol.NoiseDelivered, []byte(m.ID), "")
+		n.ackDelivered(from, m.ID)
+		if !n.firstDelivery(from, m.ID) {
+			return
+		}
+		n.events.push(PrivateMessage{ID: m.ID, From: from, Nickname: nick, Text: m.Content, Timestamp: ts, ViaCourier: viaCourier})
 	case protocol.NoiseDelivered:
 		n.events.push(Delivered{PeerID: from, MessageID: string(data)})
+		n.confirmDelivery(string(data))
 	case protocol.NoiseReadReceipt:
 		n.events.push(ReadReceipt{PeerID: from, MessageID: string(data)})
 	case protocol.NoisePrivateFile:
@@ -396,9 +467,27 @@ func (n *Node) handleEncrypted(pkt *protocol.Packet) {
 		if err != nil {
 			return
 		}
-		n.events.push(FileReceived{From: from, Nickname: nick, Private: true, Verified: true, File: *f})
-		_ = n.sendEncrypted(from, protocol.NoiseDelivered, []byte(f.ID), "")
+		n.ackDelivered(from, f.ID)
+		if !n.firstDelivery(from, f.ID) {
+			return
+		}
+		n.events.push(FileReceived{From: from, Nickname: nick, Private: true, Verified: true, File: *f, ViaCourier: viaCourier})
 	case protocol.NoiseAppData:
 		n.events.push(DataReceived{From: from, Data: data})
+	default:
+		n.handleExtendedPayload(from, t, data, ts)
+	}
+}
+
+// ackDelivered sends a delivery receipt when the sender is reachable.
+func (n *Node) ackDelivered(to PeerID, id string) {
+	n.mu.Lock()
+	p := n.peers[to]
+	online := p != nil && p.online
+	s := n.sessions[to]
+	hasSession := s != nil && s.sess != nil
+	n.mu.Unlock()
+	if online || hasSession {
+		_ = n.sendEncrypted(to, protocol.NoiseDelivered, []byte(id), "")
 	}
 }

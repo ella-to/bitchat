@@ -39,11 +39,12 @@ type PublicMessage struct {
 
 // PrivateMessage is an end-to-end encrypted direct message.
 type PrivateMessage struct {
-	ID        string
-	From      PeerID
-	Nickname  string
-	Text      string
-	Timestamp time.Time
+	ID         string
+	From       PeerID
+	Nickname   string
+	Text       string
+	Timestamp  time.Time
+	ViaCourier bool // delivered later by a store-and-forward courier
 }
 
 // Delivered is emitted when a peer acknowledges a private message.
@@ -65,6 +66,8 @@ type FileReceived struct {
 	Private  bool
 	Verified bool // public files: signature valid; private files: always true
 	File     protocol.File
+	// ViaCourier marks a private file delivered by a courier.
+	ViaCourier bool
 }
 
 // DataReceived carries opaque application bytes sent with Node.SendData.

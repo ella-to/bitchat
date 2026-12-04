@@ -27,6 +27,7 @@ import (
 	"log/slog"
 	mrand "math/rand/v2"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -98,6 +99,13 @@ type Config struct {
 	// from local time (default 10 minutes; 0 keeps the default, negative
 	// disables the check).
 	MaxClockSkew time.Duration
+	// RekeyInterval / RekeyMessages control how often session keys are
+	// ratcheted (defaults: noise.DefaultRekeyInterval / DefaultRekeyMessages).
+	RekeyInterval time.Duration
+	RekeyMessages uint64
+	// SessionMaxAge triggers a fresh pqXX handshake (new ML-KEM exchange,
+	// post-compromise security) for sessions older than this (default 24h).
+	SessionMaxAge time.Duration
 	// Logger receives debug logs (default: discard).
 	Logger *slog.Logger
 }
@@ -123,6 +131,9 @@ func (c *Config) setDefaults() {
 	}
 	if c.MaxClockSkew == 0 {
 		c.MaxClockSkew = 10 * time.Minute
+	}
+	if c.SessionMaxAge <= 0 {
+		c.SessionMaxAge = 24 * time.Hour
 	}
 	if c.Logger == nil {
 		c.Logger = slog.New(slog.DiscardHandler)
@@ -157,9 +168,13 @@ type Node struct {
 	nextAnn  time.Time
 	// lastIntro rate-limits reply announces per link.
 	lastIntro map[linkKey]time.Time
+	// aliases maps wire addresses to identities (see address.go).
+	aliases map[PeerID]PeerID
+	addr    atomic.Pointer[addrState]
 
 	transports []transport.Transport
 	seen       *dedup
+	delivered  *dedup // private message IDs already delivered (per sender)
 	reasm      *protocol.Reassembler
 	events     *eventQueue
 	stop       chan struct{}
@@ -177,12 +192,16 @@ type link struct {
 }
 
 type peer struct {
-	id       PeerID
-	nickname string
-	pub      *identity.PublicIdentity
-	lastSeen time.Time
-	direct   *linkKey
-	online   bool
+	id        PeerID // stable identity
+	addr      PeerID // current wire address if different from id (privacy mode)
+	nickname  string
+	pub       *identity.PublicIdentity
+	lastSeen  time.Time
+	direct    *linkKey
+	online    bool
+	caps      uint64
+	neighbors []PeerID // from the peer's last announce (topology)
+	annTS     uint64   // timestamp of the newest announce seen
 }
 
 // New creates a node. Call Start to begin operating.
@@ -204,8 +223,10 @@ func New(cfg Config) (*Node, error) {
 		peers:      map[PeerID]*peer{},
 		sessions:   map[PeerID]*session{},
 		lastIntro:  map[linkKey]time.Time{},
+		aliases:    map[PeerID]PeerID{},
 		transports: append([]transport.Transport(nil), cfg.Transports...),
 		seen:       newDedup(4096, 5*time.Minute),
+		delivered:  newDedup(4096, 24*time.Hour),
 		reasm:      protocol.NewReassembler(),
 		events:     newEventQueue(10000),
 		stop:       make(chan struct{}),
@@ -446,7 +467,7 @@ func (n *Node) newPacket(t protocol.MessageType, to *PeerID, payload []byte, sig
 		Type:      t,
 		TTL:       protocol.MaxTTL,
 		Timestamp: nowMillis(),
-		Sender:    n.me,
+		Sender:    n.curAddr(),
 		Recipient: to,
 		Payload:   payload,
 	}
@@ -517,7 +538,7 @@ func (n *Node) encodeOwn(pkt *protocol.Packet) ([][]byte, error) {
 // flooded to all links except the ingress (unless the ingress is shared).
 func (n *Node) routeLocked(frame []byte, to *PeerID, ingress *linkKey) []outFrame {
 	if to != nil {
-		if p := n.peers[*to]; p != nil && p.direct != nil {
+		if p := n.peers[n.resolveLocked(*to)]; p != nil && p.direct != nil {
 			if l, ok := n.links[*p.direct]; ok && (ingress == nil || *ingress != l.key || l.info.Shared) {
 				return []outFrame{{l.key, frame}}
 			}

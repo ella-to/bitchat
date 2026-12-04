@@ -31,7 +31,7 @@ func (n *Node) receive(ingress linkKey, frame []byte) {
 	if !n.seen.add(protocol.FrameID(frame), now) {
 		return
 	}
-	if pkt.Sender == n.me {
+	if n.isOwnAddr(pkt.Sender) {
 		return // our own packet echoed back
 	}
 	if !n.timestampOK(pkt.Timestamp, now) {
@@ -57,7 +57,7 @@ func (n *Node) timestampOK(ts uint64, now time.Time) bool {
 // relay forwards a frame byte-for-byte with TTL-1 after a random delay.
 func (n *Node) relay(pkt *protocol.Packet, frame []byte, ingress linkKey) {
 	ttl := protocol.FrameTTL(frame)
-	if ttl <= 1 || pkt.IsFor(n.me) {
+	if ttl <= 1 || n.isForMe(pkt) {
 		return
 	}
 	out := protocol.WithTTL(frame, ttl-1)
@@ -97,11 +97,11 @@ func (n *Node) handle(pkt *protocol.Packet, ingress linkKey, outerTTL uint8, fra
 	case protocol.TypeLeave:
 		n.handleLeave(pkt)
 	case protocol.TypeNoiseHandshake:
-		if pkt.IsFor(n.me) {
+		if n.isForMe(pkt) {
 			n.handleHandshake(pkt)
 		}
 	case protocol.TypeNoiseEncrypted:
-		if pkt.IsFor(n.me) {
+		if n.isForMe(pkt) {
 			n.handleEncrypted(pkt)
 		}
 	}
@@ -109,7 +109,7 @@ func (n *Node) handle(pkt *protocol.Packet, ingress linkKey, outerTTL uint8, fra
 
 func (n *Node) handleFragment(pkt *protocol.Packet, ingress linkKey, outerTTL uint8) {
 	// Fragments addressed to someone else are only relayed.
-	if pkt.Recipient != nil && !pkt.IsFor(n.me) {
+	if pkt.Recipient != nil && !n.isForMe(pkt) {
 		return
 	}
 	f, err := protocol.DecodeFragment(pkt.Payload)
@@ -197,7 +197,8 @@ func (n *Node) handleAnnounce(pkt *protocol.Packet, ingress linkKey, outerTTL ui
 // if the packet carries a signature that fails verification (forgery).
 func (n *Node) verifiedSender(pkt *protocol.Packet) (nick string, verified, ok bool) {
 	n.mu.Lock()
-	p := n.peers[pkt.Sender]
+	id := n.resolveLocked(pkt.Sender)
+	p := n.peers[id]
 	var pub *identity.PublicIdentity
 	if p != nil {
 		nick, pub = p.nickname, p.pub
@@ -209,8 +210,15 @@ func (n *Node) verifiedSender(pkt *protocol.Packet) (nick string, verified, ok b
 	if err := pub.VerifyPacket(pkt); err != nil {
 		return nick, false, false
 	}
-	n.touch(pkt.Sender)
+	n.touch(id)
 	return nick, true, true
+}
+
+// senderID resolves the identity behind a packet's sender address.
+func (n *Node) senderID(pkt *protocol.Packet) PeerID {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.resolveLocked(pkt.Sender)
 }
 
 func (n *Node) touch(id PeerID) {
@@ -233,7 +241,7 @@ func (n *Node) handlePublicMessage(pkt *protocol.Packet, frame []byte) {
 	id := protocol.FrameID(frame)
 	n.events.push(PublicMessage{
 		ID:        hex.EncodeToString(id[:]),
-		From:      pkt.Sender,
+		From:      n.senderID(pkt),
 		Nickname:  nick,
 		Text:      string(pkt.Payload),
 		Timestamp: time.UnixMilli(int64(pkt.Timestamp)),
@@ -250,7 +258,7 @@ func (n *Node) handlePublicFile(pkt *protocol.Packet) {
 	if !ok {
 		return
 	}
-	n.events.push(FileReceived{From: pkt.Sender, Nickname: nick, Verified: verified, File: *f})
+	n.events.push(FileReceived{From: n.senderID(pkt), Nickname: nick, Verified: verified, File: *f})
 }
 
 func (n *Node) handleLeave(pkt *protocol.Packet) {
@@ -258,7 +266,7 @@ func (n *Node) handleLeave(pkt *protocol.Packet) {
 		return
 	}
 	n.mu.Lock()
-	p := n.peers[pkt.Sender]
+	p := n.peers[n.resolveLocked(pkt.Sender)]
 	var pub *identity.PublicIdentity
 	if p != nil {
 		pub = p.pub

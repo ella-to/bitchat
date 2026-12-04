@@ -1,6 +1,7 @@
 package bitchat
 
 import (
+	"crypto/sha256"
 	"sync"
 	"time"
 )
@@ -22,6 +23,16 @@ type dedupEntry struct {
 
 func newDedup(max int, maxAge time.Duration) *dedup {
 	return &dedup{seen: make(map[[16]byte]time.Time, max), max: max, maxAge: maxAge}
+}
+
+// firstDelivery reports whether a private message/file ID from a sender is
+// new. Messages can legitimately arrive twice (a routed send retried by
+// flooding, or a courier copy), so receivers deduplicate by message ID.
+func (n *Node) firstDelivery(from PeerID, msgID string) bool {
+	h := sha256.Sum256(append(from[:], msgID...))
+	var k [16]byte
+	copy(k[:], h[:])
+	return n.delivered.add(k, time.Now())
 }
 
 // add records id and reports whether it was new.
