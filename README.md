@@ -13,7 +13,21 @@ plus `x/crypto/chacha20poly1305`. All of it is pure Go, with no cgo.
 The full wire spec is in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
 **Start here:** [GUIDE.md](GUIDE.md) (Go) · [Android guide](platform/android/GUIDE.md) ·
-[iOS / macOS guide](platform/ios/GUIDE.md) · [examples/](examples) (10 runnable programs)
+[iOS / macOS guide](platform/ios/GUIDE.md) · [examples/](examples) (16 runnable programs)
+
+## Features
+
+| | |
+|---|---|
+| Mesh | BLE flooding with TTL, dedup, fragmentation, **source routing**, **gossip sync** for late joiners |
+| Messaging | public, private (E2E), files, receipts, opaque app data |
+| Sessions | pqXX handshake (ML-KEM-768 + ML-DSA-65), **key ratcheting** every 10 min, fresh handshake daily |
+| Offline | **store-and-forward couriers**: messages sealed to the recipient's ML-KEM key |
+| Groups | **private groups** with creator-managed rosters and key rotation |
+| Channels | **named and geohash location channels** |
+| Voice | **push-to-talk** bursts (codec-agnostic, one signature per burst) |
+| Privacy | **rotating peer IDs**: identity never on air; contacts still recognise you |
+| Internet | **public relays** over WebSocket bridge meshes worldwide ([cmd/bitchat-relay](cmd/bitchat-relay)) |
 
 > Not wire-compatible with classic bitchat. ML-DSA-65 signatures are 3309 bytes,
 > and bitchat's signature slot holds 64. This implementation uses protocol
@@ -25,12 +39,12 @@ The full wire spec is in [docs/PROTOCOL.md](docs/PROTOCOL.md).
             ┌──────────────────────────────────────────────────────────┐
   your app  │  bitchat.Node  (Go API)      mobile.Node (gomobile API)  │
             ├──────────────────────────────────────────────────────────┤
-  mesh      │  flood routing · TTL · dedup · fragmentation · announces │  pure Go
-            │  peer table · pqXX sessions · receipts · files           │
+  mesh      │  flooding + source routing · dedup · fragments · sync    │  pure Go
+            │  sessions · couriers · groups · channels · voice · privacy│
             ├──────────────────────────────────────────────────────────┤
   crypto    │  identity (ML-DSA-65 + ML-KEM-768)  noise (pqXX, AEAD)   │  pure Go
             ├──────────────────────────────────────────────────────────┤
-  transport │  ble · udp (LAN multicast) · memory (tests/simulation)   │  pure Go
+  transport │  ble · ws (internet relays) · udp (LAN) · memory (tests) │  pure Go
             ├──────────────────────────────────────────────────────────┤
   BLE radio │  ble.Driver: Start / Write(link, chunk) / Stop           │
             │   Linux    BlueZ D-Bus (tinygo.org/x/bluetooth)          │  pure Go
@@ -74,17 +88,40 @@ msgID, _ := node.SendPrivate(peerID, "hello, post-quantum")   // handshakes auto
 ```
 
 Other calls: `SendPublicFile`, `SendPrivateFile`, `SendData` (opaque encrypted
-bytes), `SendReadReceipt`, `Connect`, `Peers`, `SetNickname`, `Fingerprint`.
+bytes), `SendReadReceipt`, `Connect`, `Peers`, `SetNickname`, `Fingerprint`,
+`CreateGroup`/`SendGroup`, `JoinChannel`/`SendChannel`, `StartVoice`, `Stats`.
 
 ## CLI
 
 ```sh
-go run ./cmd/bitchat -nick ali                    # Bluetooth LE
-go run ./cmd/bitchat -nick ali -ble=false -lan    # LAN multicast (no Bluetooth needed)
+go run ./cmd/bitchat -nick ali                                 # Bluetooth LE
+go run ./cmd/bitchat -nick ali -ble=false -lan                 # LAN multicast
+go run ./cmd/bitchat -nick ali -relay wss://relay.example/ws   # + internet relay
+go run ./cmd/bitchat -nick ali -privacy                        # rotating addresses
 ```
 
 Type to broadcast. Commands: `/msg <peer> <text>`, `/peers`, `/connect <peer>`,
-`/nick <name>`, `/whoami`, `/quit`.
+`/join <chan>`, `/geo <lat> <lon>`, `/c <chan> <text>`, `/gcreate <name> <peers…>`,
+`/groups`, `/g <group> <text>`, `/nick <name>`, `/whoami`, `/quit`.
+
+## Host a public relay
+
+A relay is an always-on node that clients reach over WebSocket. It joins
+separate BLE meshes into one, and it stores messages for offline peers
+(courier). It needs no trust: private traffic is end-to-end encrypted and
+public traffic is signed.
+
+```sh
+go run ./cmd/bitchat-relay -listen :8080                          # ws://host:8080/ws
+go run ./cmd/bitchat-relay -listen :443 -tls-cert c.pem -tls-key k.pem
+go run ./cmd/bitchat-relay -listen :8080 -peer wss://other.example/ws   # federate relays
+
+docker build -t bitchat-relay . && docker run -p 8080:8080 -v relay:/data bitchat-relay
+curl localhost:8080/stats
+```
+
+Behind a TLS reverse proxy, pass `-trust-proxy` so per-IP limits use
+`X-Forwarded-For`. Limits: `-max-conns`, `-max-per-ip`, `-rate-frames`, `-rate-bytes`.
 
 ## Platforms
 
@@ -139,9 +176,13 @@ PQ keys and signatures are large, and BLE is slow (tens of KB/s at best):
 | signature on a public message | +3309 B (disable with `DisableMessageSigning`) |
 | full pqXX handshake (4 messages) | ~17.5 KB, once per peer pair |
 | private message overhead | 24 B (8 B nonce + 16 B tag) |
+| courier envelope (offline message) | ~7.6 KB |
+| gossip sync filter (1000 packets) | ~2 KB |
+| privacy announce (16 tags) | ~150 B |
 
-Announces default to every 30 s, plus on every new link. Sessions persist
-for the life of the process.
+Announces default to every 30 s, plus on every new link. Source routing
+keeps directed traffic (handshakes, private messages) off unrelated
+branches of the mesh.
 
 ## Testing
 
@@ -152,7 +193,9 @@ make cross     # build every platform
 
 The tests run real multi-hop meshes in-process: a 4-node line, an 8-node ring
 with chords, reordering links, a fake BLE radio with 23- and 182-byte MTUs,
-and forged-signature rejection.
+forged-signature rejection, routed traffic avoiding off-path nodes, late
+joiners catching up via sync, courier delivery after reconnecting, group key
+rotation, address rotation, and relays over real WebSockets.
 
 ## Layout
 
@@ -164,18 +207,24 @@ noise/             pqXX handshake + replay-protected transport cipher
 transport/         Transport interface
 transport/ble/     BLE transport, link chunking, platform drivers
 transport/udp/     LAN multicast transport
+transport/ws/      WebSocket transport (relay server + client)
 transport/memory/  in-process transport for tests and simulations
+geohash/           geohash encoding for location channels
 mobile/            gomobile API for Android and iOS
 platform/android/  Kotlin BLE driver
 platform/ios/      Swift wrapper
 cmd/bitchat/       terminal client
+cmd/bitchat-relay/ public relay and courier server
 examples/          runnable examples (most need no hardware)
 docs/PROTOCOL.md   wire protocol specification
 ```
 
-## Not implemented yet
+## Not implemented
 
-Compared with upstream bitchat, these are left out: gossip sync (GCS
-`requestSync`), store-and-forward couriers, source routing (the route field is
-parsed but not used for forwarding), Nostr bridging, geohash channels,
-groups, voice, rotating peer IDs, and session rekeying.
+Nostr bridging from upstream bitchat is left out on purpose: Nostr uses
+secp256k1, which is classical crypto. Internet reach comes from the
+post-quantum relays above instead.
+
+Courier envelopes can't reach a recipient in privacy mode, because couriers
+wait for the recipient's stable-identity announce, which privacy mode never
+sends.
