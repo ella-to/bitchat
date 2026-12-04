@@ -1,0 +1,280 @@
+package bitchat
+
+import (
+	"encoding/hex"
+	mrand "math/rand/v2"
+	"time"
+	"unicode/utf8"
+
+	"ella.to/bitchat/identity"
+	"ella.to/bitchat/protocol"
+)
+
+// introInterval rate-limits announces sent in reply to new neighbours.
+const introInterval = 2 * time.Second
+
+// receive processes one frame from a link: decode, deduplicate, handle
+// locally, and relay.
+func (n *Node) receive(ingress linkKey, frame []byte) {
+	n.mu.Lock()
+	closed := n.closed
+	n.mu.Unlock()
+	if closed {
+		return
+	}
+	pkt, err := protocol.Decode(frame)
+	if err != nil {
+		n.log.Debug("drop undecodable frame", "err", err, "len", len(frame))
+		return
+	}
+	now := time.Now()
+	if !n.seen.add(protocol.FrameID(frame), now) {
+		return
+	}
+	if pkt.Sender == n.me {
+		return // our own packet echoed back
+	}
+	if !n.timestampOK(pkt.Timestamp, now) {
+		n.log.Debug("drop packet with bad timestamp", "type", pkt.Type, "from", pkt.Sender)
+		return
+	}
+
+	n.handle(pkt, ingress, pkt.TTL, frame)
+	n.relay(pkt, frame, ingress)
+}
+
+func (n *Node) timestampOK(ts uint64, now time.Time) bool {
+	if n.cfg.MaxClockSkew < 0 {
+		return true
+	}
+	d := now.Sub(time.UnixMilli(int64(ts)))
+	if d < 0 {
+		d = -d
+	}
+	return d <= n.cfg.MaxClockSkew
+}
+
+// relay forwards a frame byte-for-byte with TTL-1 after a random delay.
+func (n *Node) relay(pkt *protocol.Packet, frame []byte, ingress linkKey) {
+	ttl := protocol.FrameTTL(frame)
+	if ttl <= 1 || pkt.IsFor(n.me) {
+		return
+	}
+	out := protocol.WithTTL(frame, ttl-1)
+	n.mu.Lock()
+	outs := n.routeLocked(out, pkt.Recipient, &ingress)
+	n.mu.Unlock()
+	if len(outs) == 0 {
+		return
+	}
+	min := 2 * time.Millisecond
+	delay := min + mrand.N(n.cfg.RelayJitter)
+	time.AfterFunc(delay, func() {
+		select {
+		case <-n.stop:
+		default:
+			n.transmit(outs)
+		}
+	})
+}
+
+// handle processes a packet locally. outerTTL is the TTL of the frame as
+// it arrived on the link (for reassembled packets, that of the fragment).
+func (n *Node) handle(pkt *protocol.Packet, ingress linkKey, outerTTL uint8, frame []byte) {
+	switch pkt.Type {
+	case protocol.TypeFragment:
+		n.handleFragment(pkt, ingress, outerTTL)
+	case protocol.TypeAnnounce:
+		n.handleAnnounce(pkt, ingress, outerTTL)
+	case protocol.TypeMessage:
+		if pkt.IsBroadcast() {
+			n.handlePublicMessage(pkt, frame)
+		}
+	case protocol.TypeFileTransfer:
+		if pkt.IsBroadcast() {
+			n.handlePublicFile(pkt)
+		}
+	case protocol.TypeLeave:
+		n.handleLeave(pkt)
+	case protocol.TypeNoiseHandshake:
+		if pkt.IsFor(n.me) {
+			n.handleHandshake(pkt)
+		}
+	case protocol.TypeNoiseEncrypted:
+		if pkt.IsFor(n.me) {
+			n.handleEncrypted(pkt)
+		}
+	}
+}
+
+func (n *Node) handleFragment(pkt *protocol.Packet, ingress linkKey, outerTTL uint8) {
+	// Fragments addressed to someone else are only relayed.
+	if pkt.Recipient != nil && !pkt.IsFor(n.me) {
+		return
+	}
+	f, err := protocol.DecodeFragment(pkt.Payload)
+	if err != nil || f.OriginalType == protocol.TypeFragment {
+		return
+	}
+	frame, done := n.reasm.Add(pkt.Sender, f)
+	if !done {
+		return
+	}
+	inner, err := protocol.Decode(frame)
+	if err != nil || inner.Sender != pkt.Sender || inner.Type != f.OriginalType {
+		n.log.Debug("drop bad reassembled packet", "err", err)
+		return
+	}
+	if !n.seen.add(protocol.FrameID(frame), time.Now()) {
+		return
+	}
+	n.handle(inner, ingress, outerTTL, frame)
+}
+
+func (n *Node) handleAnnounce(pkt *protocol.Packet, ingress linkKey, outerTTL uint8) {
+	a, err := protocol.DecodeAnnouncement(pkt.Payload)
+	if err != nil {
+		return
+	}
+	pub, err := identity.NewPublicIdentity(a.KEMKey, a.SigningKey)
+	if err != nil || pub.PeerID() != pkt.Sender {
+		n.log.Debug("drop announce with mismatched identity", "from", pkt.Sender)
+		return
+	}
+	if err := pub.VerifyPacket(pkt); err != nil {
+		n.log.Debug("drop announce with bad signature", "from", pkt.Sender)
+		return
+	}
+
+	n.mu.Lock()
+	p := n.peers[pkt.Sender]
+	isNew := p == nil
+	if isNew {
+		if len(n.peers) >= maxPeers {
+			n.evictPeerLocked()
+		}
+		p = &peer{id: pkt.Sender}
+		n.peers[pkt.Sender] = p
+	}
+	wasOnline := p.online
+	nickChanged := p.nickname != "" && p.nickname != a.Nickname
+	p.nickname = a.Nickname
+	p.pub = pub
+	p.lastSeen = time.Now()
+	p.online = true
+	introduce := false
+	if outerTTL == protocol.MaxTTL {
+		k := ingress
+		p.direct = &k
+		// A newly seen direct neighbour may have joined a shared link
+		// after our last announce: answer with ours (rate limited).
+		if !wasOnline && time.Since(n.lastIntro[ingress]) > introInterval {
+			n.lastIntro[ingress] = time.Now()
+			introduce = true
+		}
+	}
+	info := n.peerInfoLocked(p)
+	n.mu.Unlock()
+
+	if introduce {
+		go func() {
+			if err := n.announce(&ingress); err != nil {
+				n.log.Debug("announce failed", "err", err)
+			}
+		}()
+	}
+
+	switch {
+	case !wasOnline:
+		n.events.push(PeerJoined{Peer: info})
+	case nickChanged:
+		n.events.push(PeerUpdated{Peer: info})
+	}
+}
+
+// verifiedSender looks up the sender's identity and checks pkt's signature.
+// It returns the nickname and whether the signature verified. ok is false
+// if the packet carries a signature that fails verification (forgery).
+func (n *Node) verifiedSender(pkt *protocol.Packet) (nick string, verified, ok bool) {
+	n.mu.Lock()
+	p := n.peers[pkt.Sender]
+	var pub *identity.PublicIdentity
+	if p != nil {
+		nick, pub = p.nickname, p.pub
+	}
+	n.mu.Unlock()
+	if len(pkt.Signature) == 0 || pub == nil {
+		return nick, false, true
+	}
+	if err := pub.VerifyPacket(pkt); err != nil {
+		return nick, false, false
+	}
+	n.touch(pkt.Sender)
+	return nick, true, true
+}
+
+func (n *Node) touch(id PeerID) {
+	n.mu.Lock()
+	if p := n.peers[id]; p != nil {
+		p.lastSeen = time.Now()
+	}
+	n.mu.Unlock()
+}
+
+func (n *Node) handlePublicMessage(pkt *protocol.Packet, frame []byte) {
+	if len(pkt.Payload) == 0 || len(pkt.Payload) > MaxMessageLen || !utf8.Valid(pkt.Payload) {
+		return
+	}
+	nick, verified, ok := n.verifiedSender(pkt)
+	if !ok {
+		n.log.Debug("drop public message with bad signature", "from", pkt.Sender)
+		return
+	}
+	id := protocol.FrameID(frame)
+	n.events.push(PublicMessage{
+		ID:        hex.EncodeToString(id[:]),
+		From:      pkt.Sender,
+		Nickname:  nick,
+		Text:      string(pkt.Payload),
+		Timestamp: time.UnixMilli(int64(pkt.Timestamp)),
+		Verified:  verified,
+	})
+}
+
+func (n *Node) handlePublicFile(pkt *protocol.Packet) {
+	f, err := protocol.DecodeFile(pkt.Payload)
+	if err != nil {
+		return
+	}
+	nick, verified, ok := n.verifiedSender(pkt)
+	if !ok {
+		return
+	}
+	n.events.push(FileReceived{From: pkt.Sender, Nickname: nick, Verified: verified, File: *f})
+}
+
+func (n *Node) handleLeave(pkt *protocol.Packet) {
+	if len(pkt.Signature) == 0 {
+		return
+	}
+	n.mu.Lock()
+	p := n.peers[pkt.Sender]
+	var pub *identity.PublicIdentity
+	if p != nil {
+		pub = p.pub
+	}
+	n.mu.Unlock()
+	if pub == nil || pub.VerifyPacket(pkt) != nil {
+		return
+	}
+	n.mu.Lock()
+	was := p.online
+	p.online = false
+	p.direct = nil
+	nick := p.nickname
+	delete(n.sessions, p.id)
+	n.mu.Unlock()
+	if was {
+		n.events.push(PeerLeft{PeerID: p.id, Nickname: nick})
+	}
+}

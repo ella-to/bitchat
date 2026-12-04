@@ -1,0 +1,691 @@
+// Package bitchat is a portable Go implementation of a bitchat-style
+// Bluetooth mesh chat protocol with post-quantum cryptography:
+//
+//   - key exchange / encryption: ML-KEM-768 (FIPS 203) in a Noise-style
+//     pqXX handshake, ChaCha20-Poly1305 transport encryption;
+//   - signatures: ML-DSA-65 (FIPS 204) on announces, public messages and
+//     inside the handshake.
+//
+// A Node runs the mesh (flood routing with TTL, duplicate suppression,
+// fragmentation, peer discovery and end-to-end sessions) over any number of
+// transports (Bluetooth LE, LAN UDP, in-memory). Typical use:
+//
+//	id, _ := identity.LoadOrCreate("bitchat.id")
+//	bt, _ := ble.New(ble.Config{})
+//	node, _ := bitchat.New(bitchat.Config{Identity: id, Nickname: "ali", Transports: []transport.Transport{bt}})
+//	node.Start()
+//	go func() { for ev := range node.Events() { ... } }()
+//	node.SendPublic("hello mesh")
+//	node.SendPrivate(peerID, "hello you")
+package bitchat
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	mrand "math/rand/v2"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"ella.to/bitchat/identity"
+	"ella.to/bitchat/protocol"
+	"ella.to/bitchat/transport"
+)
+
+// PeerID is a mesh peer identifier (first 8 bytes of the identity
+// fingerprint).
+type PeerID = protocol.PeerID
+
+// ParsePeerID parses a hex peer ID.
+func ParsePeerID(s string) (PeerID, error) { return protocol.ParsePeerID(s) }
+
+// MaxMessageLen bounds the UTF-8 size of a chat message.
+const MaxMessageLen = 32 * 1024
+
+const (
+	// maxPeers caps the peer table; the least recently seen offline peer
+	// is evicted first (identities are cheap to mint, so this bounds memory).
+	maxPeers = 2048
+	// forgetPeerAfter drops offline peers without a session.
+	forgetPeerAfter = 24 * time.Hour
+)
+
+// evictPeerLocked makes room in the peer table, preferring offline peers.
+func (n *Node) evictPeerLocked() {
+	var victim *peer
+	for _, p := range n.peers {
+		if victim == nil || (!p.online && victim.online) ||
+			(p.online == victim.online && p.lastSeen.Before(victim.lastSeen)) {
+			victim = p
+		}
+	}
+	if victim != nil {
+		delete(n.peers, victim.id)
+		delete(n.sessions, victim.id)
+	}
+}
+
+// Config configures a Node. Only Identity is required.
+type Config struct {
+	Identity   *identity.Identity
+	Nickname   string
+	Transports []transport.Transport
+
+	// AnnounceInterval is the period of signed presence announces
+	// (default 30s; each announce is ~6.5 KB because of PQ key sizes).
+	AnnounceInterval time.Duration
+	// PeerTimeout marks a peer offline when nothing was heard from it
+	// (default 3 x AnnounceInterval).
+	PeerTimeout time.Duration
+	// DisableMessageSigning skips the 3309-byte ML-DSA signature on public
+	// messages and files (announces and leaves are always signed).
+	DisableMessageSigning bool
+	// MaxFrameSize: frames larger than this are fragmented (default 512).
+	MaxFrameSize int
+	// FragmentChunk is the payload carried per fragment
+	// (default protocol.DefaultFragmentChunk).
+	FragmentChunk int
+	// RelayJitter is the maximum random delay before relaying (default
+	// 80ms), which desynchronises neighbours re-broadcasting the same
+	// packet.
+	RelayJitter time.Duration
+	// HandshakeTimeout bounds a pqXX handshake (default 30s).
+	HandshakeTimeout time.Duration
+	// MaxClockSkew drops packets whose timestamp differs more than this
+	// from local time (default 10 minutes; 0 keeps the default, negative
+	// disables the check).
+	MaxClockSkew time.Duration
+	// Logger receives debug logs (default: discard).
+	Logger *slog.Logger
+}
+
+func (c *Config) setDefaults() {
+	if c.AnnounceInterval <= 0 {
+		c.AnnounceInterval = 30 * time.Second
+	}
+	if c.PeerTimeout <= 0 {
+		c.PeerTimeout = 3 * c.AnnounceInterval
+	}
+	if c.MaxFrameSize <= 0 {
+		c.MaxFrameSize = 512
+	}
+	if c.FragmentChunk <= 0 {
+		c.FragmentChunk = protocol.DefaultFragmentChunk
+	}
+	if c.RelayJitter <= 0 {
+		c.RelayJitter = 80 * time.Millisecond
+	}
+	if c.HandshakeTimeout <= 0 {
+		c.HandshakeTimeout = 30 * time.Second
+	}
+	if c.MaxClockSkew == 0 {
+		c.MaxClockSkew = 10 * time.Minute
+	}
+	if c.Logger == nil {
+		c.Logger = slog.New(slog.DiscardHandler)
+	}
+}
+
+// PeerInfo is a snapshot of a known peer.
+type PeerInfo struct {
+	ID          PeerID
+	Nickname    string
+	Fingerprint string // hex SHA-256 identity fingerprint
+	Online      bool
+	Direct      bool // currently a direct (one-hop) neighbour
+	LastSeen    time.Time
+	HasSession  bool // an established post-quantum session exists
+}
+
+// Node is a mesh participant. All methods are safe for concurrent use.
+type Node struct {
+	cfg Config
+	id  *identity.Identity
+	me  PeerID
+	log *slog.Logger
+
+	mu       sync.Mutex
+	nickname string
+	links    map[linkKey]*link
+	peers    map[PeerID]*peer
+	sessions map[PeerID]*session
+	started  bool
+	closed   bool
+	nextAnn  time.Time
+	// lastIntro rate-limits reply announces per link.
+	lastIntro map[linkKey]time.Time
+
+	transports []transport.Transport
+	seen       *dedup
+	reasm      *protocol.Reassembler
+	events     *eventQueue
+	stop       chan struct{}
+	wg         sync.WaitGroup
+}
+
+type linkKey struct {
+	t  transport.Transport
+	id transport.LinkID
+}
+
+type link struct {
+	key  linkKey
+	info transport.LinkInfo
+}
+
+type peer struct {
+	id       PeerID
+	nickname string
+	pub      *identity.PublicIdentity
+	lastSeen time.Time
+	direct   *linkKey
+	online   bool
+}
+
+// New creates a node. Call Start to begin operating.
+func New(cfg Config) (*Node, error) {
+	if cfg.Identity == nil {
+		return nil, errors.New("bitchat: Config.Identity is required")
+	}
+	if len(cfg.Nickname) > protocol.MaxNicknameLen || !utf8.ValidString(cfg.Nickname) {
+		return nil, errors.New("bitchat: invalid nickname")
+	}
+	cfg.setDefaults()
+	n := &Node{
+		cfg:        cfg,
+		id:         cfg.Identity,
+		me:         cfg.Identity.PeerID(),
+		log:        cfg.Logger,
+		nickname:   cfg.Nickname,
+		links:      map[linkKey]*link{},
+		peers:      map[PeerID]*peer{},
+		sessions:   map[PeerID]*session{},
+		lastIntro:  map[linkKey]time.Time{},
+		transports: append([]transport.Transport(nil), cfg.Transports...),
+		seen:       newDedup(4096, 5*time.Minute),
+		reasm:      protocol.NewReassembler(),
+		events:     newEventQueue(10000),
+		stop:       make(chan struct{}),
+	}
+	if n.nickname == "" {
+		n.nickname = "anon" + n.me.String()[:4]
+	}
+	return n, nil
+}
+
+// ID returns this node's peer ID.
+func (n *Node) ID() PeerID { return n.me }
+
+// Identity returns this node's identity.
+func (n *Node) Identity() *identity.Identity { return n.id }
+
+// Fingerprint returns this node's hex identity fingerprint.
+func (n *Node) Fingerprint() string { return n.id.Public().FingerprintHex() }
+
+// Events returns the event stream. It is closed by Close.
+func (n *Node) Events() <-chan Event { return n.events.ch }
+
+// Nickname returns the current nickname.
+func (n *Node) Nickname() string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.nickname
+}
+
+// SetNickname changes the nickname and re-announces.
+func (n *Node) SetNickname(nick string) error {
+	if len(nick) > protocol.MaxNicknameLen || !utf8.ValidString(nick) || nick == "" {
+		return errors.New("bitchat: invalid nickname")
+	}
+	n.mu.Lock()
+	n.nickname = nick
+	n.mu.Unlock()
+	return n.announce(nil)
+}
+
+// Start starts all transports and the maintenance loop.
+func (n *Node) Start() error {
+	n.mu.Lock()
+	if n.started || n.closed {
+		n.mu.Unlock()
+		return errors.New("bitchat: already started or closed")
+	}
+	n.started = true
+	n.nextAnn = time.Now().Add(n.jittered(n.cfg.AnnounceInterval))
+	ts := append([]transport.Transport(nil), n.transports...)
+	n.mu.Unlock()
+
+	for _, t := range ts {
+		if err := t.Start(handler{n}); err != nil {
+			return fmt.Errorf("bitchat: start %s: %w", t.Name(), err)
+		}
+	}
+	n.wg.Add(1)
+	go n.maintenance()
+	return nil
+}
+
+// AddTransport adds and (if the node is running) starts a transport.
+func (n *Node) AddTransport(t transport.Transport) error {
+	n.mu.Lock()
+	if n.closed {
+		n.mu.Unlock()
+		return transport.ErrClosed
+	}
+	n.transports = append(n.transports, t)
+	started := n.started
+	n.mu.Unlock()
+	if started {
+		return t.Start(handler{n})
+	}
+	return nil
+}
+
+// Close sends a signed leave, stops transports and closes Events.
+func (n *Node) Close() error {
+	n.mu.Lock()
+	if n.closed {
+		n.mu.Unlock()
+		return nil
+	}
+	hadLinks := len(n.links) > 0
+	started := n.started
+	n.mu.Unlock()
+
+	if started && hadLinks {
+		if pkt, err := n.newSigned(protocol.TypeLeave, nil, nil); err == nil {
+			n.sendOwn(pkt)
+			time.Sleep(150 * time.Millisecond) // let transports flush
+		}
+	}
+
+	n.mu.Lock()
+	n.closed = true
+	ts := n.transports
+	n.mu.Unlock()
+	close(n.stop)
+	var errs []error
+	for _, t := range ts {
+		if err := t.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	n.wg.Wait()
+	n.events.close()
+	return errors.Join(errs...)
+}
+
+// Peers returns a snapshot of all known peers.
+func (n *Node) Peers() []PeerInfo {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	out := make([]PeerInfo, 0, len(n.peers))
+	for _, p := range n.peers {
+		out = append(out, n.peerInfoLocked(p))
+	}
+	return out
+}
+
+// Peer returns information about one peer.
+func (n *Node) Peer(id PeerID) (PeerInfo, bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	p, ok := n.peers[id]
+	if !ok {
+		return PeerInfo{}, false
+	}
+	return n.peerInfoLocked(p), true
+}
+
+func (n *Node) peerInfoLocked(p *peer) PeerInfo {
+	info := PeerInfo{ID: p.id, Nickname: p.nickname, Online: p.online, LastSeen: p.lastSeen}
+	if p.pub != nil {
+		info.Fingerprint = p.pub.FingerprintHex()
+	}
+	if p.direct != nil {
+		_, info.Direct = n.links[*p.direct]
+	}
+	if s := n.sessions[p.id]; s != nil && s.sess != nil {
+		info.HasSession = true
+	}
+	return info
+}
+
+// SendPublic broadcasts a chat message to the whole mesh.
+func (n *Node) SendPublic(text string) error {
+	if len(text) == 0 || len(text) > MaxMessageLen || !utf8.ValidString(text) {
+		return errors.New("bitchat: invalid message")
+	}
+	pkt, err := n.newPacket(protocol.TypeMessage, nil, []byte(text), !n.cfg.DisableMessageSigning)
+	if err != nil {
+		return err
+	}
+	return n.sendOwn(pkt)
+}
+
+// SendPublicFile broadcasts a file (max protocol.MaxFileSize).
+func (n *Node) SendPublicFile(name, mime string, data []byte) (string, error) {
+	f := protocol.File{ID: newMessageID(), Name: name, MIME: mime, Content: data}
+	b, err := f.Encode()
+	if err != nil {
+		return "", err
+	}
+	pkt, err := n.newPacket(protocol.TypeFileTransfer, nil, b, !n.cfg.DisableMessageSigning)
+	if err != nil {
+		return "", err
+	}
+	return f.ID, n.sendOwn(pkt)
+}
+
+// SendPrivate sends an end-to-end encrypted message. If no session exists
+// one is negotiated first (the message is queued meanwhile). The returned
+// ID is echoed in Delivered / ReadReceipt events.
+func (n *Node) SendPrivate(to PeerID, text string) (string, error) {
+	if len(text) == 0 || len(text) > MaxMessageLen || !utf8.ValidString(text) {
+		return "", errors.New("bitchat: invalid message")
+	}
+	m := protocol.PrivateMessage{ID: newMessageID(), Content: text}
+	b, err := m.Encode()
+	if err != nil {
+		return "", err
+	}
+	return m.ID, n.sendEncrypted(to, protocol.NoisePrivateMessage, b, m.ID)
+}
+
+// SendPrivateFile sends an end-to-end encrypted file.
+func (n *Node) SendPrivateFile(to PeerID, name, mime string, data []byte) (string, error) {
+	f := protocol.File{ID: newMessageID(), Name: name, MIME: mime, Content: data}
+	b, err := f.Encode()
+	if err != nil {
+		return "", err
+	}
+	return f.ID, n.sendEncrypted(to, protocol.NoisePrivateFile, b, f.ID)
+}
+
+// SendReadReceipt tells a peer that a private message was read.
+func (n *Node) SendReadReceipt(to PeerID, messageID string) error {
+	return n.sendEncrypted(to, protocol.NoiseReadReceipt, []byte(messageID), "")
+}
+
+// SendData sends opaque, end-to-end encrypted application bytes.
+func (n *Node) SendData(to PeerID, data []byte) error {
+	if len(data) > protocol.MaxFileSize {
+		return protocol.ErrTooLarge
+	}
+	return n.sendEncrypted(to, protocol.NoiseAppData, data, "")
+}
+
+// Connect proactively establishes a session with a peer.
+func (n *Node) Connect(to PeerID) error {
+	if to == n.me {
+		return errors.New("bitchat: cannot connect to self")
+	}
+	n.mu.Lock()
+	outs := n.ensureSessionLocked(to)
+	n.mu.Unlock()
+	n.transmit(outs)
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// packet construction and sending
+
+func newMessageID() string {
+	var b [16]byte
+	rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func nowMillis() uint64 { return uint64(time.Now().UnixMilli()) }
+
+func (n *Node) newPacket(t protocol.MessageType, to *PeerID, payload []byte, sign bool) (*protocol.Packet, error) {
+	pkt := &protocol.Packet{
+		Type:      t,
+		TTL:       protocol.MaxTTL,
+		Timestamp: nowMillis(),
+		Sender:    n.me,
+		Recipient: to,
+		Payload:   payload,
+	}
+	if sign {
+		if err := n.id.SignPacket(pkt); err != nil {
+			return nil, err
+		}
+	}
+	return pkt, nil
+}
+
+func (n *Node) newSigned(t protocol.MessageType, to *PeerID, payload []byte) (*protocol.Packet, error) {
+	return n.newPacket(t, to, payload, true)
+}
+
+type outFrame struct {
+	key   linkKey
+	frame []byte
+}
+
+// sendOwn encodes, fragments if necessary, and transmits a packet we
+// originate.
+func (n *Node) sendOwn(pkt *protocol.Packet) error {
+	frames, err := n.encodeOwn(pkt)
+	if err != nil {
+		return err
+	}
+	n.mu.Lock()
+	var outs []outFrame
+	for _, f := range frames {
+		outs = append(outs, n.routeLocked(f, pkt.Recipient, nil)...)
+	}
+	n.mu.Unlock()
+	n.transmit(outs)
+	return nil
+}
+
+// encodeOwn returns the frames to send for pkt (one, or its fragments),
+// marking them all as seen so echoes are dropped.
+func (n *Node) encodeOwn(pkt *protocol.Packet) ([][]byte, error) {
+	frame, err := pkt.Marshal()
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	n.seen.add(protocol.FrameID(frame), now)
+	if len(frame) <= n.cfg.MaxFrameSize {
+		return [][]byte{frame}, nil
+	}
+	frags, err := protocol.Split(pkt, frame, n.cfg.FragmentChunk)
+	if err != nil {
+		return nil, err
+	}
+	out := make([][]byte, 0, len(frags))
+	for _, f := range frags {
+		b, err := f.Marshal()
+		if err != nil {
+			return nil, err
+		}
+		n.seen.add(protocol.FrameID(b), now)
+		out = append(out, b)
+	}
+	return out, nil
+}
+
+// routeLocked picks the links a frame goes out on. Directed frames go only
+// to the recipient's link when it is a direct neighbour; everything else is
+// flooded to all links except the ingress (unless the ingress is shared).
+func (n *Node) routeLocked(frame []byte, to *PeerID, ingress *linkKey) []outFrame {
+	if to != nil {
+		if p := n.peers[*to]; p != nil && p.direct != nil {
+			if l, ok := n.links[*p.direct]; ok && (ingress == nil || *ingress != l.key || l.info.Shared) {
+				return []outFrame{{l.key, frame}}
+			}
+		}
+	}
+	outs := make([]outFrame, 0, len(n.links))
+	for k, l := range n.links {
+		if ingress != nil && k == *ingress && !l.info.Shared {
+			continue
+		}
+		outs = append(outs, outFrame{k, frame})
+	}
+	return outs
+}
+
+func (n *Node) transmit(outs []outFrame) {
+	for _, o := range outs {
+		if err := o.key.t.Send(o.key.id, o.frame); err != nil {
+			n.log.Debug("send failed", "transport", o.key.t.Name(), "link", o.key.id, "err", err)
+		}
+	}
+}
+
+func (n *Node) jittered(d time.Duration) time.Duration {
+	j := d / 5
+	if j <= 0 {
+		return d
+	}
+	return d - j + mrand.N(2*j)
+}
+
+// ---------------------------------------------------------------------------
+// announces and maintenance
+
+func (n *Node) buildAnnounce() (*protocol.Packet, error) {
+	n.mu.Lock()
+	a := protocol.Announcement{
+		Nickname:   n.nickname,
+		KEMKey:     n.id.Public().KEMKey(),
+		SigningKey: n.id.Public().SigningKey(),
+	}
+	for _, p := range n.peers {
+		if p.direct != nil && p.online {
+			if _, ok := n.links[*p.direct]; ok {
+				a.Neighbors = append(a.Neighbors, p.id)
+			}
+		}
+	}
+	n.mu.Unlock()
+	payload, err := a.Encode()
+	if err != nil {
+		return nil, err
+	}
+	return n.newSigned(protocol.TypeAnnounce, nil, payload)
+}
+
+// announce sends a signed announce on one link (or all when only is nil).
+func (n *Node) announce(only *linkKey) error {
+	pkt, err := n.buildAnnounce()
+	if err != nil {
+		return err
+	}
+	frames, err := n.encodeOwn(pkt)
+	if err != nil {
+		return err
+	}
+	n.mu.Lock()
+	var outs []outFrame
+	for _, f := range frames {
+		if only != nil {
+			if _, ok := n.links[*only]; ok {
+				outs = append(outs, outFrame{*only, f})
+			}
+			continue
+		}
+		outs = append(outs, n.routeLocked(f, nil, nil)...)
+	}
+	n.mu.Unlock()
+	n.transmit(outs)
+	return nil
+}
+
+func (n *Node) maintenance() {
+	defer n.wg.Done()
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-n.stop:
+			return
+		case now := <-tick.C:
+			n.mu.Lock()
+			due := now.After(n.nextAnn) && len(n.links) > 0
+			if due {
+				n.nextAnn = now.Add(n.jittered(n.cfg.AnnounceInterval))
+			}
+			for id, p := range n.peers {
+				if p.online && now.Sub(p.lastSeen) > n.cfg.PeerTimeout {
+					p.online = false
+					p.direct = nil
+					n.events.push(PeerLeft{PeerID: p.id, Nickname: p.nickname, TimedOut: true})
+				}
+				if !p.online && now.Sub(p.lastSeen) > forgetPeerAfter {
+					if s := n.sessions[id]; s == nil || (s.sess == nil && len(s.pending) == 0) {
+						delete(n.peers, id)
+						delete(n.sessions, id)
+					}
+				}
+			}
+			outs := n.expireHandshakesLocked(now)
+			n.mu.Unlock()
+			n.transmit(outs)
+			if due {
+				if err := n.announce(nil); err != nil {
+					n.log.Debug("announce failed", "err", err)
+				}
+			}
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// transport handler
+
+type handler struct{ n *Node }
+
+func (h handler) LinkUp(t transport.Transport, id transport.LinkID, info transport.LinkInfo) {
+	n := h.n
+	k := linkKey{t, id}
+	n.mu.Lock()
+	if n.closed {
+		n.mu.Unlock()
+		return
+	}
+	_, existed := n.links[k]
+	n.links[k] = &link{key: k, info: info}
+	n.mu.Unlock()
+	if !existed {
+		n.events.push(LinkChanged{Transport: t.Name(), Link: string(id), Up: true})
+	}
+	n.log.Debug("link up", "transport", t.Name(), "link", id, "refresh", existed)
+	// Introduce ourselves to the new neighbour(s).
+	go func() {
+		time.Sleep(time.Duration(mrand.N(50)) * time.Millisecond)
+		if err := n.announce(&k); err != nil {
+			n.log.Debug("announce failed", "err", err)
+		}
+	}()
+}
+
+func (h handler) LinkDown(t transport.Transport, id transport.LinkID) {
+	n := h.n
+	k := linkKey{t, id}
+	n.mu.Lock()
+	_, existed := n.links[k]
+	delete(n.links, k)
+	delete(n.lastIntro, k)
+	for _, p := range n.peers {
+		if p.direct != nil && *p.direct == k {
+			p.direct = nil
+		}
+	}
+	n.mu.Unlock()
+	if existed {
+		n.events.push(LinkChanged{Transport: t.Name(), Link: string(id), Up: false})
+	}
+}
+
+func (h handler) Frame(t transport.Transport, id transport.LinkID, frame []byte) {
+	h.n.receive(linkKey{t, id}, frame)
+}

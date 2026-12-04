@@ -1,0 +1,167 @@
+package bitchat
+
+import (
+	"sync"
+	"time"
+
+	"ella.to/bitchat/protocol"
+)
+
+// Event is delivered on Node.Events. Use a type switch on the concrete
+// types below.
+type Event interface{ isEvent() }
+
+// PeerJoined is emitted when a peer is first seen (or comes back after
+// timing out). Peer identity is always verified (announces are signed).
+type PeerJoined struct{ Peer PeerInfo }
+
+// PeerUpdated is emitted when a known peer changes its nickname.
+type PeerUpdated struct{ Peer PeerInfo }
+
+// PeerLeft is emitted when a peer sends a signed leave or times out.
+type PeerLeft struct {
+	PeerID   PeerID
+	Nickname string
+	TimedOut bool
+}
+
+// PublicMessage is a broadcast chat message.
+type PublicMessage struct {
+	ID        string // stable across the mesh (derived from the frame)
+	From      PeerID
+	Nickname  string
+	Text      string
+	Timestamp time.Time
+	// Verified is true when the message carried a valid ML-DSA-65
+	// signature from the sender's announced identity.
+	Verified bool
+}
+
+// PrivateMessage is an end-to-end encrypted direct message.
+type PrivateMessage struct {
+	ID        string
+	From      PeerID
+	Nickname  string
+	Text      string
+	Timestamp time.Time
+}
+
+// Delivered is emitted when a peer acknowledges a private message.
+type Delivered struct {
+	PeerID    PeerID
+	MessageID string
+}
+
+// ReadReceipt is emitted when a peer marks a private message as read.
+type ReadReceipt struct {
+	PeerID    PeerID
+	MessageID string
+}
+
+// FileReceived is a public (signed) or private (encrypted) file.
+type FileReceived struct {
+	From     PeerID
+	Nickname string
+	Private  bool
+	Verified bool // public files: signature valid; private files: always true
+	File     protocol.File
+}
+
+// DataReceived carries opaque application bytes sent with Node.SendData.
+type DataReceived struct {
+	From PeerID
+	Data []byte
+}
+
+// SessionEstablished is emitted when a post-quantum session with a peer is
+// ready. Fingerprint is the peer's identity fingerprint; HandshakeHash can be
+// compared out of band to rule out a man in the middle.
+type SessionEstablished struct {
+	PeerID        PeerID
+	Fingerprint   string
+	HandshakeHash []byte
+}
+
+// SendFailed is emitted when queued private payloads are dropped because no
+// session could be established.
+type SendFailed struct {
+	PeerID    PeerID
+	MessageID string
+	Reason    string
+}
+
+// LinkChanged reports transport links appearing or disappearing.
+type LinkChanged struct {
+	Transport string
+	Link      string
+	Up        bool
+}
+
+func (PeerJoined) isEvent()         {}
+func (PeerUpdated) isEvent()        {}
+func (PeerLeft) isEvent()           {}
+func (PublicMessage) isEvent()      {}
+func (PrivateMessage) isEvent()     {}
+func (Delivered) isEvent()          {}
+func (ReadReceipt) isEvent()        {}
+func (FileReceived) isEvent()       {}
+func (DataReceived) isEvent()       {}
+func (SessionEstablished) isEvent() {}
+func (SendFailed) isEvent()         {}
+func (LinkChanged) isEvent()        {}
+
+// eventQueue is an unbounded (but capped) FIFO feeding a channel, so the
+// mesh never blocks on a slow consumer.
+type eventQueue struct {
+	mu     sync.Mutex
+	cond   *sync.Cond
+	q      []Event
+	closed bool
+	ch     chan Event
+	max    int
+}
+
+func newEventQueue(max int) *eventQueue {
+	e := &eventQueue{ch: make(chan Event), max: max}
+	e.cond = sync.NewCond(&e.mu)
+	go e.run()
+	return e
+}
+
+func (e *eventQueue) push(ev Event) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return
+	}
+	if len(e.q) >= e.max {
+		e.q = e.q[1:] // drop oldest
+	}
+	e.q = append(e.q, ev)
+	e.cond.Signal()
+}
+
+func (e *eventQueue) run() {
+	for {
+		e.mu.Lock()
+		for len(e.q) == 0 && !e.closed {
+			e.cond.Wait()
+		}
+		if len(e.q) == 0 && e.closed {
+			e.mu.Unlock()
+			close(e.ch)
+			return
+		}
+		ev := e.q[0]
+		e.q = e.q[1:]
+		e.mu.Unlock()
+		e.ch <- ev
+	}
+}
+
+func (e *eventQueue) close() {
+	e.mu.Lock()
+	e.closed = true
+	e.cond.Broadcast()
+	e.mu.Unlock()
+}
