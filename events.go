@@ -120,6 +120,18 @@ type GroupMessage struct {
 	Verified  bool // carried a valid ML-DSA signature
 }
 
+// ChannelMessage is a public message in a joined channel.
+type ChannelMessage struct {
+	Channel   string // e.g. "general" or "geo:dr5ru"
+	ID        string
+	From      PeerID
+	Nickname  string
+	Text      string
+	Timestamp time.Time
+	Verified  bool
+}
+
+func (ChannelMessage) isEvent()     {}
 func (GroupJoined) isEvent()        {}
 func (GroupUpdated) isEvent()       {}
 func (GroupRemoved) isEvent()       {}
