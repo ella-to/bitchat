@@ -1,0 +1,20 @@
+# Examples
+
+Every example is a single `main.go`. Run it from the repo root:
+
+```sh
+go run ./examples/01-hello-mesh
+```
+
+| # | Example | Shows | Hardware |
+|---|---------|-------|----------|
+| 01 | [hello-mesh](01-hello-mesh) | 3 nodes, public message relayed through a middle node | none |
+| 02 | [private-chat](02-private-chat) | PQ session, private message, delivered + read receipts | none |
+| 03 | [relay-chain](03-relay-chain) | private message across 5 relays, peer table | none |
+| 04 | [file-transfer](04-file-transfer) | 200 KB signed public file, encrypted private file | none |
+| 05 | [chat](05-chat) | real chat client in 60 lines | Bluetooth or LAN |
+| 06 | [tcp-transport](06-tcp-transport) | write your own `transport.Transport` (TCP) | none |
+| 07 | [custom-ble-driver](07-custom-ble-driver) | write your own `ble.Driver` (the Kotlin/ObjC contract) | none |
+| 08 | [identity](08-identity) | seeds, fingerprints, ML-DSA signing, ML-KEM encapsulation | none |
+| 09 | [simulation](09-simulation) | random lossy mesh, delivery rate | none |
+| 10 | [app-data](10-app-data) | your own encrypted protocol on top (JSON request/reply) | none |
