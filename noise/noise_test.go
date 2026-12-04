@@ -3,6 +3,7 @@ package noise
 import (
 	"bytes"
 	"testing"
+	"time"
 
 	"ella.to/bitchat/identity"
 )
@@ -152,6 +153,85 @@ func BenchmarkHandshake(b *testing.B) {
 				b.Fatal(err)
 			}
 			src, dst = dst, src
+		}
+	}
+}
+
+func TestRekeyRatchet(t *testing.T) {
+	a, _ := identity.Generate()
+	b, _ := identity.Generate()
+	si, sr, _ := runHandshake(t, a, b)
+	si.SetRekeyPolicy(0, 10) // new key every 10 messages
+
+	var msgs [][]byte
+	for i := range 55 {
+		m, err := si.Encrypt(nil, []byte{byte(i)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		msgs = append(msgs, m)
+	}
+	if si.SendEpoch() != 5 {
+		t.Fatalf("epoch %d, want 5", si.SendEpoch())
+	}
+	// Deliver epoch 0, then jump to epoch 3 (skip 1-2), then stragglers.
+	for _, m := range msgs[:10] {
+		if _, err := sr.Decrypt(nil, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, m := range msgs[30:40] {
+		if _, err := sr.Decrypt(nil, m); err != nil {
+			t.Fatalf("fast-forward failed: %v", err)
+		}
+	}
+	if _, err := sr.Decrypt(nil, msgs[25]); err != nil { // previous epoch (2) still accepted
+		t.Fatalf("previous-epoch straggler rejected: %v", err)
+	}
+	if _, err := sr.Decrypt(nil, msgs[15]); err != ErrReplay { // epoch 1: key erased
+		t.Fatalf("old epoch accepted: %v", err)
+	}
+	if _, err := sr.Decrypt(nil, msgs[35]); err != ErrReplay {
+		t.Fatalf("replay accepted: %v", err)
+	}
+	for _, m := range msgs[40:] {
+		if _, err := sr.Decrypt(nil, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestRekeyForgedEpochDoesNotAdvance(t *testing.T) {
+	a, _ := identity.Generate()
+	b, _ := identity.Generate()
+	si, sr, _ := runHandshake(t, a, b)
+	m, _ := si.Encrypt(nil, []byte("x"))
+	forged := append([]byte(nil), m...)
+	forged[1] = 5 // epoch 5, garbage auth
+	if _, err := sr.Decrypt(nil, forged); err == nil {
+		t.Fatal("forged epoch accepted")
+	}
+	if _, err := sr.Decrypt(nil, m); err != nil {
+		t.Fatalf("receiver state corrupted by forged epoch: %v", err)
+	}
+}
+
+func TestRekeyByTime(t *testing.T) {
+	a, _ := identity.Generate()
+	b, _ := identity.Generate()
+	si, sr, _ := runHandshake(t, a, b)
+	clock := time.Now()
+	si.now = func() time.Time { return clock }
+	si.SetRekeyPolicy(time.Minute, 0)
+	m1, _ := si.Encrypt(nil, []byte("1"))
+	clock = clock.Add(2 * time.Minute)
+	m2, _ := si.Encrypt(nil, []byte("2"))
+	if si.SendEpoch() != 1 {
+		t.Fatal("time-based rekey did not happen")
+	}
+	for _, m := range [][]byte{m2, m1} {
+		if _, err := sr.Decrypt(nil, m); err != nil {
+			t.Fatal(err)
 		}
 	}
 }
