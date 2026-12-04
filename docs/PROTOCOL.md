@@ -79,10 +79,20 @@ offset size field
 | 0x01 | announce        | broadcast  | always      | Announcement TLV (§4) |
 | 0x02 | message         | broadcast  | default yes | UTF-8 text (≤ 32 KiB) |
 | 0x03 | leave           | broadcast  | always      | empty |
+| 0x04 | courierEnvelope | directed   | deposit yes | §12 |
 | 0x10 | noiseHandshake  | directed   | no          | `step u8 || handshake message` (§6) |
 | 0x11 | noiseEncrypted  | directed   | no          | transport message (§7) |
 | 0x20 | fragment        | inherits   | no          | §5 |
+| 0x21 | requestSync     | one hop    | no          | GCS filter (§11) |
 | 0x22 | fileTransfer    | broadcast  | default yes | File TLV (§8) |
+| 0x25 | groupMessage    | broadcast  | default yes | group ciphertext (§13) |
+| 0x29 | voiceFrame      | broadcast  | final only  | voice packet (§15) |
+| 0x2C | announceV2      | broadcast  | never       | identity-free presence (§16) |
+| 0x2D | channelMessage  | broadcast  | default yes | channel TLV (§14) |
+
+Timestamps: packets more than 10 minutes in the future or older than the
+sync window (30 minutes) are dropped; duplicate suppression remembers frame
+IDs for that whole window.
 
 ## 4. Announce
 
@@ -94,7 +104,7 @@ TLV entries `type u8 || length u16 || value`. Unknown types are ignored.
 | 0x02 | kemKey       | ML-KEM-768 encapsulation key, 1184 B (required) |
 | 0x03 | signingKey   | ML-DSA-65 public key, 1952 B (required) |
 | 0x04 | neighbors    | n × 8-byte peer IDs of direct neighbours (≤ 16) |
-| 0x05 | capabilities | big-endian bitfield (reserved, currently 0) |
+| 0x05 | capabilities | big-endian bitfield: 0x1 courier, 0x2 relay |
 
 Receivers verify `peerID(kemKey, signingKey) == senderID` and the signature.
 An announce received with `ttl == 7` came from a direct neighbour; the
@@ -171,18 +181,27 @@ initiator's under keys only the responder's static key can derive).
 ## 7. Transport messages
 
 ```
-nonce u64 (big-endian) || ChaCha20-Poly1305(k, nonce32||LE64(nonce), ad, plaintext)
-ad        = senderID || recipientID
+epoch u16 || counter u48 (big-endian, 8 bytes) ||
+ChaCha20-Poly1305(k_epoch, 32 zero bits || LE64(counter), ad, plaintext)
+ad        = senderAddress || recipientAddress
 plaintext = noisePayloadType u8 || data
 ```
 
-The explicit nonce tolerates mesh reordering; receivers keep a 1024-entry
-sliding replay window. Payload types: `0x01` private message (TLV `0x00` id,
-`0x01` content; 2-byte lengths), `0x02` read receipt (message ID), `0x03`
-delivered (message ID), `0x20` private file (File TLV), `0x7F` opaque
-application data. Receivers send `delivered` automatically for messages and
-files. If a node receives traffic it cannot decrypt (e.g. it restarted), it
-re-initiates the handshake (rate-limited).
+**Rekeying.** Each direction starts at epoch 0 with its `Split()` key and
+ratchets `k_{e+1} = HKDF-SHA256(k_e, info="bitchat-pq/v1/rekey")` after
+10 minutes or 65,536 messages, erasing the old key (forward secrecy inside a
+session). Receivers fast-forward up to 16 epochs (committing only after a
+message authenticates), keep the previous epoch for stragglers, and keep a
+1024-entry replay window per epoch. Sessions older than 24 h are replaced
+by a fresh pqXX handshake (new ML-KEM exchange) for post-compromise
+security.
+
+Payload types: `0x01` private message (TLV `0x00` id, `0x01` content;
+2-byte lengths), `0x02` read receipt, `0x03` delivered, `0x06` group invite,
+`0x07` group update (§13), `0x08` voice packet (§15), `0x20` private file,
+`0x30` recognition secret (§16), `0x7F` opaque application data. Receivers
+acknowledge messages and files with `delivered` and deduplicate by message
+ID. Traffic that cannot be decrypted triggers a (rate-limited) new handshake.
 
 ## 8. Files
 
@@ -191,18 +210,138 @@ TLV with 4-byte lengths: `0x04` id, `0x01` name, `0x02` MIME type,
 
 ## 9. Relaying
 
-On receipt: decode, drop if the frame ID was seen in the last 5 minutes,
-drop our own packets and packets whose timestamp is more than 10 minutes
-off. Process locally, then if `ttl > 1` and the packet is not addressed to
-us, forward the frame with `ttl - 1` after a random 2–80 ms delay:
+On receipt: decode, drop duplicates (frame ID), our own packets and stale
+timestamps. Process locally, then if `ttl > 1` and the packet is not
+addressed to us, forward the frame with `ttl - 1` after a random 2–80 ms
+delay:
 
-* directed packets go only to the recipient's link if it is a known direct
-  neighbour, otherwise they are flooded;
+* source-routed packets (§10) go only to the next hop;
+* other directed packets go only to the recipient's link if it is a known
+  direct neighbour, otherwise they are flooded;
 * broadcast packets go to every link except the one they arrived on, unless
   that link is *shared* (a GATT server notifying several centrals, or a LAN
   multicast group).
 
-## 10. BLE link layer
+## 10. Source routing
+
+Announces list each node's direct neighbours (signed). A sender builds a
+graph from edges that **both** endpoints list (its own neighbour list is
+authoritative for edges touching it), runs BFS to the recipient and, if the
+path has 1–4 intermediate hops, writes them into the route field
+(`HAS_ROUTE`). A relay finds itself in the route and forwards only to the
+next hop (or the recipient after the last hop); nodes not on the route do not
+relay. Fragments inherit the route. If a routed private message gets no
+`delivered` within 10 s, the sender resends it by flooding and suppresses
+routing to that peer for 60 s; handshake retries always flood.
+
+## 11. Gossip sync
+
+Nodes keep recent broadcast frames (public, channel and group messages, and
+the newest announce per sender) for 30 minutes, up to 1000 items. On every
+new link and every 30 s they send each neighbour a `requestSync` (TTL 1)
+whose payload is a Golomb-coded set of the frame IDs they hold:
+
+```
+version u8 (1) || P u8 (14) || N u32 (items) || K u32 (distinct values) || rice bits
+h(id) = BE64(id[0:8]) mod (N << P), sorted, delta-encoded, Golomb-Rice parameter P
+```
+
+The neighbour answers (at most every 5 s per link) on that link only with
+up to 200 items / 256 KiB that are not in the filter, announces first,
+re-emitted with TTL 1 so they never flood. 1000 IDs ≈ 2 KB, false positive
+rate 1/16384.
+
+## 12. Couriers (store and forward)
+
+A private payload for a peer whose keys are known but who is offline is
+sealed to its static ML-KEM key:
+
+```
+deposit = 0x01 || id [16] || expiry u64 ms (≤ 24 h) || senderKEM [1184] || senderDSA [1952] ||
+          kemCiphertext [1088] || ChaCha20-Poly1305(k, nonce 0, noisePayload, ad = id || expiry)
+k       = HKDF-SHA256(ss, info = "bitchat-pq/v1/courier" || id || sender || recipient || expiry)
+```
+
+The packet uses the sender's and recipient's **stable identities** and is
+signed by the sender (the included keys let anyone verify it). Nodes with the
+courier capability verify and store deposits for offline recipients (caps:
+32 per recipient, 64 per sender, 2048 / 32 MiB total) and, when the
+recipient announces, send `courierEnvelope` deliveries
+(`0x02 || deposit frame`, routed like any directed packet), up to 3 times.
+Recipients deduplicate by envelope ID and message ID.
+
+## 13. Groups
+
+The creator owns the roster and a 32-byte group key. It distributes
+`groupInvite` / `groupUpdate` session payloads (TLV `0x10` state, `0x11`
+key; state = id, name, creator, epoch, members) over pairwise sessions or
+courier envelopes. Members accept them only from the creator and only with
+a higher epoch; an update without the recipient (and without a key) means it
+was removed. Removing members rotates the key.
+
+```
+groupMessage payload = groupID [16] || epoch u32 || nonce [24] ||
+                       XChaCha20-Poly1305(key_epoch, nonce, privateMessageTLV,
+                                          ad = "bitchat-pq/v1/group" || groupID || epoch || senderAddress)
+```
+
+Group messages are flooded, ML-DSA signed by default, and kept in gossip
+sync so members catch up through any node. Receivers keep the previous
+epoch's key for late messages.
+
+## 14. Channels
+
+`channelMessage` payload: TLV (2-byte lengths) `0x01` channel name (≤ 64,
+lowercase), `0x02` text. Location channels are `geo:<geohash>` at
+bitchat's precision levels (2 region, 4 province, 5 city, 6 neighborhood,
+7 block); clients usually join the cell and its 8 neighbours. Every node
+relays and syncs all channels; only joined channels surface to the app.
+
+## 15. Voice
+
+```
+voice packet = burstID [8] || seq u16 || flags u8 (0x01 final) || codec u8 || count u8 ||
+               count × (len u16 || frame) || [digest [32] if final]
+digest       = SHA-256 chain: d_0 = 0^32, d_{i+1} = SHA-256(d_i || body_i) over packets 0..final-1
+```
+
+Applications encode audio (e.g. Opus); ~5 frames go in each packet. Public
+bursts are `voiceFrame` broadcasts with TTL 3; only the final packet is
+signed, so one ML-DSA signature authenticates the whole burst (receivers
+verify when every packet arrived). Private bursts ride the session (`0x08`).
+Voice is never synced or couriered.
+
+## 16. Privacy mode (rotating peer IDs)
+
+A privacy-mode node transmits from `addr_e = HMAC-SHA256(K, "bitchat-pq/v1/address" || e)[0:8]`
+with `K = HKDF(seed, "bitchat-pq/v1/privacy")` and epoch
+`e = floor(unix / 900)`, and announces with `announceV2`:
+
+```
+version u8 (1) || epoch u32 || caps u64 || tagCount u8 || tags (8 each) || neighborCount u8 || neighbours
+tag = HMAC-SHA256(secret_contact, "bitchat-pq/v1/tag" || epoch || addr_e)[0:8]
+```
+
+Tags are padded with random values to a multiple of 16 and shuffled. After
+any session, the privacy node sends the peer a per-contact recognition
+secret and its nickname (`0x30`, inside the session); the peer then maps
+each new address to the stable identity. Strangers only see anonymous,
+unlinkable presence; they can still handshake with an address (pqXX
+encrypts static keys, and the handshake binds the address to the proven
+identity). Broadcast signatures, signed leaves and courier deposits are
+disabled in privacy mode because they would reveal the identity.
+
+## 17. Internet relays
+
+Relays are ordinary nodes reachable over WebSocket (`/ws`, one binary
+message = one frame); clients and other relays dial them and each
+connection is a link. They advertise the relay capability (0x2) and usually
+act as couriers. Relays need no trust: they see addresses and timing, but
+private payloads are end-to-end encrypted and public ones are signed.
+Servers enforce connection caps (total, per IP), a 64 KiB frame limit and
+per-connection rate limits.
+
+## 18. BLE link layer
 
 * Service `D3628603-30E9-4132-8F64-3830342A19C5`, one characteristic
   `0C7D9DF2-3B4B-43A3-997B-5F628E5FD6D3` (read, write, write without
