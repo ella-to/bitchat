@@ -95,10 +95,17 @@ type Config struct {
 	RelayJitter time.Duration
 	// HandshakeTimeout bounds a pqXX handshake (default 30s).
 	HandshakeTimeout time.Duration
-	// MaxClockSkew drops packets whose timestamp differs more than this
-	// from local time (default 10 minutes; 0 keeps the default, negative
-	// disables the check).
+	// MaxClockSkew drops packets timestamped further than this in the
+	// future (default 10 minutes; negative disables timestamp checks).
 	MaxClockSkew time.Duration
+	// SyncWindow is how long broadcast packets are kept for gossip sync
+	// and the maximum accepted packet age (default 30 minutes).
+	SyncWindow time.Duration
+	// SyncInterval is how often neighbours exchange sync filters
+	// (default 30s; negative disables gossip sync).
+	SyncInterval time.Duration
+	// MaxSyncItems bounds the gossip sync store (default 1000).
+	MaxSyncItems int
 	// RekeyInterval / RekeyMessages control how often session keys are
 	// ratcheted (defaults: noise.DefaultRekeyInterval / DefaultRekeyMessages).
 	RekeyInterval time.Duration
@@ -131,6 +138,15 @@ func (c *Config) setDefaults() {
 	}
 	if c.MaxClockSkew == 0 {
 		c.MaxClockSkew = 10 * time.Minute
+	}
+	if c.SyncWindow <= 0 {
+		c.SyncWindow = 30 * time.Minute
+	}
+	if c.SyncInterval == 0 {
+		c.SyncInterval = 30 * time.Second
+	}
+	if c.MaxSyncItems <= 0 {
+		c.MaxSyncItems = 1000
 	}
 	if c.SessionMaxAge <= 0 {
 		c.SessionMaxAge = 24 * time.Hour
@@ -166,6 +182,9 @@ type Node struct {
 	started  bool
 	closed   bool
 	nextAnn  time.Time
+	nextSync time.Time
+	// lastSyncResp rate-limits answers to sync requests per link.
+	lastSyncResp map[linkKey]time.Time
 	// lastIntro rate-limits reply announces per link.
 	lastIntro map[linkKey]time.Time
 	// routedAcks tracks source-routed sends awaiting a delivery receipt;
@@ -178,6 +197,7 @@ type Node struct {
 
 	transports []transport.Transport
 	seen       *dedup
+	syncs      *syncStore
 	delivered  *dedup // private message IDs already delivered (per sender)
 	reasm      *protocol.Reassembler
 	events     *eventQueue
@@ -231,7 +251,9 @@ func New(cfg Config) (*Node, error) {
 		routedAcks:      map[string]*routedSend{},
 		routeSuppressed: map[PeerID]time.Time{},
 		transports:      append([]transport.Transport(nil), cfg.Transports...),
-		seen:            newDedup(4096, 5*time.Minute),
+		seen:            newDedup(16384, cfg.SyncWindow+cfg.MaxClockSkew),
+		syncs:           newSyncStore(cfg.MaxSyncItems, cfg.SyncWindow),
+		lastSyncResp:    map[linkKey]time.Time{},
 		delivered:       newDedup(4096, 24*time.Hour),
 		reasm:           protocol.NewReassembler(),
 		events:          newEventQueue(10000),
@@ -282,6 +304,7 @@ func (n *Node) Start() error {
 	}
 	n.started = true
 	n.nextAnn = time.Now().Add(n.jittered(n.cfg.AnnounceInterval))
+	n.nextSync = time.Now().Add(n.jittered(n.cfg.SyncInterval))
 	ts := append([]transport.Transport(nil), n.transports...)
 	n.mu.Unlock()
 
@@ -520,6 +543,7 @@ func (n *Node) encodeOwn(pkt *protocol.Packet) ([][]byte, error) {
 	}
 	now := time.Now()
 	n.seen.add(protocol.FrameID(frame), now)
+	n.syncs.add(pkt, frame)
 	if len(frame) <= n.cfg.MaxFrameSize {
 		return [][]byte{frame}, nil
 	}
@@ -659,6 +683,7 @@ func (n *Node) maintenance() {
 					n.log.Debug("announce failed", "err", err)
 				}
 			}
+			n.syncLoopTick(now)
 		}
 	}
 }
@@ -690,6 +715,7 @@ func (h handler) LinkUp(t transport.Transport, id transport.LinkID, info transpo
 			n.log.Debug("announce failed", "err", err)
 		}
 	}()
+	n.scheduleLinkSync(k)
 }
 
 func (h handler) LinkDown(t transport.Transport, id transport.LinkID) {
@@ -699,6 +725,7 @@ func (h handler) LinkDown(t transport.Transport, id transport.LinkID) {
 	_, existed := n.links[k]
 	delete(n.links, k)
 	delete(n.lastIntro, k)
+	delete(n.lastSyncResp, k)
 	for _, p := range n.peers {
 		if p.direct != nil && *p.direct == k {
 			p.direct = nil

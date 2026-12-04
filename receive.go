@@ -43,15 +43,17 @@ func (n *Node) receive(ingress linkKey, frame []byte) {
 	n.relay(pkt, frame, ingress)
 }
 
+// timestampOK accepts packets up to MaxClockSkew in the future and up to
+// SyncWindow in the past (gossip sync delivers older packets).
 func (n *Node) timestampOK(ts uint64, now time.Time) bool {
 	if n.cfg.MaxClockSkew < 0 {
 		return true
 	}
 	d := now.Sub(time.UnixMilli(int64(ts)))
 	if d < 0 {
-		d = -d
+		return -d <= n.cfg.MaxClockSkew
 	}
-	return d <= n.cfg.MaxClockSkew
+	return d <= n.cfg.SyncWindow
 }
 
 // relay forwards a frame byte-for-byte with TTL-1 after a random delay.
@@ -93,7 +95,7 @@ func (n *Node) handle(pkt *protocol.Packet, ingress linkKey, outerTTL uint8, fra
 	case protocol.TypeFragment:
 		n.handleFragment(pkt, ingress, outerTTL)
 	case protocol.TypeAnnounce:
-		n.handleAnnounce(pkt, ingress, outerTTL)
+		n.handleAnnounce(pkt, ingress, outerTTL, frame)
 	case protocol.TypeMessage:
 		if pkt.IsBroadcast() {
 			n.handlePublicMessage(pkt, frame)
@@ -104,6 +106,8 @@ func (n *Node) handle(pkt *protocol.Packet, ingress linkKey, outerTTL uint8, fra
 		}
 	case protocol.TypeLeave:
 		n.handleLeave(pkt)
+	case protocol.TypeRequestSync:
+		n.handleRequestSync(pkt, ingress)
 	case protocol.TypeNoiseHandshake:
 		if n.isForMe(pkt) {
 			n.handleHandshake(pkt)
@@ -139,7 +143,7 @@ func (n *Node) handleFragment(pkt *protocol.Packet, ingress linkKey, outerTTL ui
 	n.handle(inner, ingress, outerTTL, frame)
 }
 
-func (n *Node) handleAnnounce(pkt *protocol.Packet, ingress linkKey, outerTTL uint8) {
+func (n *Node) handleAnnounce(pkt *protocol.Packet, ingress linkKey, outerTTL uint8, frame []byte) {
 	a, err := protocol.DecodeAnnouncement(pkt.Payload)
 	if err != nil {
 		return
@@ -153,6 +157,10 @@ func (n *Node) handleAnnounce(pkt *protocol.Packet, ingress linkKey, outerTTL ui
 		n.log.Debug("drop announce with bad signature", "from", pkt.Sender)
 		return
 	}
+	n.syncs.add(pkt, frame)
+	// Announces older than PeerTimeout (e.g. from gossip sync) teach us
+	// keys and nicknames but do not mark the peer online.
+	fresh := time.Since(time.UnixMilli(int64(pkt.Timestamp))) <= n.cfg.PeerTimeout
 
 	n.mu.Lock()
 	p := n.peers[pkt.Sender]
@@ -175,6 +183,10 @@ func (n *Node) handleAnnounce(pkt *protocol.Packet, ingress linkKey, outerTTL ui
 	p.pub = pub
 	p.neighbors = a.Neighbors
 	p.caps = a.Capabilities
+	if !fresh {
+		n.mu.Unlock()
+		return
+	}
 	p.lastSeen = time.Now()
 	p.online = true
 	introduce := false
@@ -253,6 +265,7 @@ func (n *Node) handlePublicMessage(pkt *protocol.Packet, frame []byte) {
 		n.log.Debug("drop public message with bad signature", "from", pkt.Sender)
 		return
 	}
+	n.syncs.add(pkt, frame)
 	id := protocol.FrameID(frame)
 	n.events.push(PublicMessage{
 		ID:        hex.EncodeToString(id[:]),
