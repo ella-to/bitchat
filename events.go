@@ -131,6 +131,32 @@ type ChannelMessage struct {
 	Verified  bool
 }
 
+// VoiceFrame carries encoded audio frames from one packet of a burst.
+// Packets may arrive out of order; use Seq for a jitter buffer.
+type VoiceFrame struct {
+	BurstID  string
+	From     PeerID
+	Nickname string
+	Seq      uint16
+	Codec    uint8
+	Frames   [][]byte
+	Private  bool
+}
+
+// VoiceEnd marks the end of a burst. For public bursts, Verified means
+// every packet arrived and the final packet's ML-DSA signature over the
+// burst digest is valid; private bursts are authenticated by the session.
+type VoiceEnd struct {
+	BurstID  string
+	From     PeerID
+	Nickname string
+	Private  bool
+	Verified bool
+	Packets  int
+}
+
+func (VoiceFrame) isEvent()         {}
+func (VoiceEnd) isEvent()           {}
 func (ChannelMessage) isEvent()     {}
 func (GroupJoined) isEvent()        {}
 func (GroupUpdated) isEvent()       {}

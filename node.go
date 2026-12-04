@@ -122,6 +122,8 @@ type Config struct {
 	// CourierTTL is how long our envelopes stay deliverable (default and
 	// maximum 24h).
 	CourierTTL time.Duration
+	// VoiceTTL limits how far public voice travels (default 3 hops).
+	VoiceTTL uint8
 	// Capabilities are extra announce capability bits (protocol.Cap*).
 	Capabilities uint64
 	// Logger receives debug logs (default: discard).
@@ -165,6 +167,9 @@ func (c *Config) setDefaults() {
 	if c.Courier {
 		c.Capabilities |= protocol.CapCourier
 	}
+	if c.VoiceTTL == 0 || c.VoiceTTL > protocol.MaxTTL {
+		c.VoiceTTL = 3
+	}
 	if c.SessionMaxAge <= 0 {
 		c.SessionMaxAge = 24 * time.Hour
 	}
@@ -200,6 +205,7 @@ type Node struct {
 	sessions map[PeerID]*session
 	groups   map[GroupID]*group
 	channels map[string]bool
+	bursts   map[burstKey]*burstState
 	started  bool
 	closed   bool
 	nextAnn  time.Time
@@ -272,6 +278,7 @@ func New(cfg Config) (*Node, error) {
 		aliases:         map[PeerID]PeerID{},
 		groups:          map[GroupID]*group{},
 		channels:        map[string]bool{},
+		bursts:          map[burstKey]*burstState{},
 		routedAcks:      map[string]*routedSend{},
 		routeSuppressed: map[PeerID]time.Time{},
 		transports:      append([]transport.Transport(nil), cfg.Transports...),

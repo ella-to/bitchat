@@ -110,6 +110,10 @@ func (n *Node) handle(pkt *protocol.Packet, ingress linkKey, outerTTL uint8, fra
 		n.handleRequestSync(pkt, ingress)
 	case protocol.TypeCourierEnvelope:
 		n.handleCourier(pkt, frame)
+	case protocol.TypeVoiceFrame:
+		if pkt.IsBroadcast() {
+			n.handlePublicVoice(pkt)
+		}
 	case protocol.TypeChannelMessage:
 		if pkt.IsBroadcast() {
 			n.handleChannelMessage(pkt, frame)
