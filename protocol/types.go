@@ -78,6 +78,13 @@ const (
 	TypeNoiseEncrypted MessageType = 0x11 // session-encrypted payload (directed)
 	TypeFragment       MessageType = 0x20 // one piece of a larger packet
 	TypeFileTransfer   MessageType = 0x22 // public file / binary blob
+
+	TypeCourierEnvelope MessageType = 0x04 // store-and-forward sealed message
+	TypeRequestSync     MessageType = 0x21 // gossip sync filter (one hop)
+	TypeGroupMessage    MessageType = 0x25 // group-key encrypted broadcast
+	TypeVoiceFrame      MessageType = 0x29 // push-to-talk burst packet
+	TypeAnnounceV2      MessageType = 0x2C // identity-free presence (privacy mode)
+	TypeChannelMessage  MessageType = 0x2D // public message in a named/geohash channel
 )
 
 func (t MessageType) String() string {
@@ -96,6 +103,18 @@ func (t MessageType) String() string {
 		return "fragment"
 	case TypeFileTransfer:
 		return "fileTransfer"
+	case TypeCourierEnvelope:
+		return "courierEnvelope"
+	case TypeRequestSync:
+		return "requestSync"
+	case TypeGroupMessage:
+		return "groupMessage"
+	case TypeVoiceFrame:
+		return "voiceFrame"
+	case TypeAnnounceV2:
+		return "announceV2"
+	case TypeChannelMessage:
+		return "channelMessage"
 	default:
 		return fmt.Sprintf("type(0x%02x)", uint8(t))
 	}
@@ -106,7 +125,8 @@ func (t MessageType) String() string {
 // contain compressed data.
 func (t MessageType) compressible() bool {
 	switch t {
-	case TypeNoiseHandshake, TypeNoiseEncrypted, TypeFragment:
+	case TypeNoiseHandshake, TypeNoiseEncrypted, TypeFragment, TypeCourierEnvelope,
+		TypeGroupMessage, TypeVoiceFrame, TypeRequestSync:
 		return false
 	}
 	return true
