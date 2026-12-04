@@ -171,6 +171,10 @@ const (
 	NoisePrivateMessage NoisePayloadType = 0x01 // PrivateMessage TLV
 	NoiseReadReceipt    NoisePayloadType = 0x02 // message ID (UTF-8)
 	NoiseDelivered      NoisePayloadType = 0x03 // message ID (UTF-8)
+	NoiseGroupInvite    NoisePayloadType = 0x06 // group state + key (creator-signed)
+	NoiseGroupUpdate    NoisePayloadType = 0x07 // group key rotation / roster change
+	NoiseVoiceFrame     NoisePayloadType = 0x08 // private push-to-talk burst packet
+	NoiseRecognition    NoisePayloadType = 0x30 // privacy-mode contact pairing
 	NoisePrivateFile    NoisePayloadType = 0x20 // File TLV
 	NoiseAppData        NoisePayloadType = 0x7F // opaque application bytes
 )

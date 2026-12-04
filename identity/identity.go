@@ -45,8 +45,9 @@ const (
 )
 
 func init() {
-	if SignatureSize != protocol.SignatureSize {
-		panic("identity: protocol.SignatureSize does not match ML-DSA-65")
+	if SignatureSize != protocol.SignatureSize || KEMPublicKeySize != protocol.KEMPublicKeySize ||
+		SigningKeySize != protocol.DSAPublicKeySize || mlkem.CiphertextSize768 != protocol.KEMCiphertextSize {
+		panic("identity: protocol key sizes do not match ML-KEM-768 / ML-DSA-65")
 	}
 }
 
