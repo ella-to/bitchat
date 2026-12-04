@@ -15,6 +15,7 @@ func TestChannels(t *testing.T) {
 	net.Connect("A", "B")
 	net.Connect("B", "C") // B relays without joining
 	waitPeer(t, a, c.ID())
+	waitPeer(t, c, a.ID()) // C needs A's key to verify signatures
 
 	here := GeohashChannel(43.6532, -79.3832, geohash.Neighborhood)
 	if err := c.JoinChannel("#General", here); err != nil {
