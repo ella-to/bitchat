@@ -12,6 +12,8 @@ func (n *Node) handleExtendedPayload(from PeerID, t protocol.NoisePayloadType, d
 	switch t {
 	case protocol.NoiseGroupInvite, protocol.NoiseGroupUpdate:
 		n.handleGroupKey(from, t, data)
+	case protocol.NoiseRecognition:
+		n.handleRecognition(from, data)
 	case protocol.NoiseVoiceFrame:
 		n.mu.Lock()
 		nick := ""

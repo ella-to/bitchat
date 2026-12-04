@@ -192,6 +192,9 @@ func (n *Node) authenticateLocked(from PeerID, proven PeerID) (PeerID, bool) {
 	if p := n.peers[from]; p != nil && p.pub != nil {
 		return from, false // a known stable identity lives at this address
 	}
+	if p := n.peers[from]; p != nil {
+		delete(n.peers, from) // anonymous entry: we now know who it is
+	}
 	n.bindAliasLocked(from, proven)
 	return proven, true
 }
@@ -340,7 +343,10 @@ func (n *Node) establishLocked(id PeerID, s *session, outs []outFrame) (*Session
 		p.pub = sess.Remote()
 	}
 	p.lastSeen = time.Now()
-	n.onSessionLocked(id, sess)
+	if !s.hsAddr.IsZero() && s.hsAddr != id {
+		p.addr = s.hsAddr // privacy-mode peer: keep talking to its address
+	}
+	outs = append(outs, n.onSessionLocked(id, sess)...)
 
 	for _, q := range s.pending {
 		more, err := n.encryptedFramesLocked(id, sess, q.t, q.data, q.msgID)

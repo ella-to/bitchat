@@ -122,6 +122,12 @@ type Config struct {
 	// CourierTTL is how long our envelopes stay deliverable (default and
 	// maximum 24h).
 	CourierTTL time.Duration
+	// Privacy enables rotating ephemeral addresses and identity-free
+	// presence (see privacy.go). It disables broadcast signatures, signed
+	// leaves and sending courier envelopes, which would reveal identity.
+	Privacy bool
+	// PrivacyEpoch is how often the address rotates (default 15 minutes).
+	PrivacyEpoch time.Duration
 	// VoiceTTL limits how far public voice travels (default 3 hops).
 	VoiceTTL uint8
 	// Capabilities are extra announce capability bits (protocol.Cap*).
@@ -167,6 +173,13 @@ func (c *Config) setDefaults() {
 	if c.Courier {
 		c.Capabilities |= protocol.CapCourier
 	}
+	if c.PrivacyEpoch < time.Second {
+		c.PrivacyEpoch = defaultPrivacyEpoch
+	}
+	if c.Privacy {
+		c.DisableMessageSigning = true
+		c.DisableCourier = true
+	}
 	if c.VoiceTTL == 0 || c.VoiceTTL > protocol.MaxTTL {
 		c.VoiceTTL = 3
 	}
@@ -187,8 +200,11 @@ type PeerInfo struct {
 	Direct      bool // currently a direct (one-hop) neighbour
 	// Capabilities advertised by the peer (protocol.CapCourier, CapRelay).
 	Capabilities uint64
-	LastSeen     time.Time
-	HasSession   bool // an established post-quantum session exists
+	// Anonymous peers are privacy-mode nodes we cannot recognise: ID is
+	// their current ephemeral address and there is no fingerprint.
+	Anonymous  bool
+	LastSeen   time.Time
+	HasSession bool // an established post-quantum session exists
 }
 
 // Node is a mesh participant. All methods are safe for concurrent use.
@@ -206,6 +222,8 @@ type Node struct {
 	groups   map[GroupID]*group
 	channels map[string]bool
 	bursts   map[burstKey]*burstState
+	contacts map[PeerID]*contact
+	privacy  *privacyState // nil unless Config.Privacy
 	started  bool
 	closed   bool
 	nextAnn  time.Time
@@ -279,6 +297,7 @@ func New(cfg Config) (*Node, error) {
 		groups:          map[GroupID]*group{},
 		channels:        map[string]bool{},
 		bursts:          map[burstKey]*burstState{},
+		contacts:        map[PeerID]*contact{},
 		routedAcks:      map[string]*routedSend{},
 		routeSuppressed: map[PeerID]time.Time{},
 		transports:      append([]transport.Transport(nil), cfg.Transports...),
@@ -293,6 +312,7 @@ func New(cfg Config) (*Node, error) {
 	if cfg.Courier {
 		n.couriers = newCourierStore()
 	}
+	n.initPrivacy()
 	if n.nickname == "" {
 		n.nickname = "anon" + n.me.String()[:4]
 	}
@@ -379,7 +399,7 @@ func (n *Node) Close() error {
 	started := n.started
 	n.mu.Unlock()
 
-	if started && hadLinks {
+	if started && hadLinks && !n.privacyEnabled() {
 		if pkt, err := n.newSigned(protocol.TypeLeave, nil, nil); err == nil {
 			n.sendOwn(pkt)
 			time.Sleep(150 * time.Millisecond) // let transports flush
@@ -425,7 +445,7 @@ func (n *Node) Peer(id PeerID) (PeerInfo, bool) {
 }
 
 func (n *Node) peerInfoLocked(p *peer) PeerInfo {
-	info := PeerInfo{ID: p.id, Nickname: p.nickname, Online: p.online, LastSeen: p.lastSeen, Capabilities: p.caps}
+	info := PeerInfo{ID: p.id, Nickname: p.nickname, Online: p.online, LastSeen: p.lastSeen, Capabilities: p.caps, Anonymous: p.pub == nil}
 	if p.pub != nil {
 		info.Fingerprint = p.pub.FingerprintHex()
 	}
@@ -656,9 +676,14 @@ func (n *Node) buildAnnounce() (*protocol.Packet, error) {
 	return n.newSigned(protocol.TypeAnnounce, nil, payload)
 }
 
-// announce sends a signed announce on one link (or all when only is nil).
+// announce sends our presence on one link (or all when only is nil): a
+// signed announce, or identity-free AnnounceV2 in privacy mode.
 func (n *Node) announce(only *linkKey) error {
-	pkt, err := n.buildAnnounce()
+	build := n.buildAnnounce
+	if n.privacyEnabled() {
+		build = n.buildAnnounceV2
+	}
+	pkt, err := build()
 	if err != nil {
 		return err
 	}
@@ -702,6 +727,10 @@ func (n *Node) maintenance() {
 					p.direct = nil
 					n.events.push(PeerLeft{PeerID: p.id, Nickname: p.nickname, TimedOut: true})
 				}
+				if !p.online && p.pub == nil {
+					delete(n.peers, id) // anonymous presence that went away
+					continue
+				}
 				if !p.online && now.Sub(p.lastSeen) > forgetPeerAfter {
 					if s := n.sessions[id]; s == nil || (s.sess == nil && len(s.pending) == 0) {
 						delete(n.peers, id)
@@ -719,6 +748,9 @@ func (n *Node) maintenance() {
 				}
 			}
 			n.syncLoopTick(now)
+			if n.rotateAddress(now) {
+				go func() { _ = n.announce(nil) }()
+			}
 		}
 	}
 }
