@@ -108,6 +108,8 @@ func (n *Node) handle(pkt *protocol.Packet, ingress linkKey, outerTTL uint8, fra
 		n.handleLeave(pkt)
 	case protocol.TypeRequestSync:
 		n.handleRequestSync(pkt, ingress)
+	case protocol.TypeCourierEnvelope:
+		n.handleCourier(pkt, frame)
 	case protocol.TypeNoiseHandshake:
 		if n.isForMe(pkt) {
 			n.handleHandshake(pkt)
@@ -120,12 +122,14 @@ func (n *Node) handle(pkt *protocol.Packet, ingress linkKey, outerTTL uint8, fra
 }
 
 func (n *Node) handleFragment(pkt *protocol.Packet, ingress linkKey, outerTTL uint8) {
-	// Fragments addressed to someone else are only relayed.
-	if pkt.Recipient != nil && !n.isForMe(pkt) {
-		return
-	}
 	f, err := protocol.DecodeFragment(pkt.Payload)
 	if err != nil || f.OriginalType == protocol.TypeFragment {
+		return
+	}
+	// Fragments addressed to someone else are only relayed, except courier
+	// envelopes, which couriers reassemble to store.
+	if pkt.Recipient != nil && !n.isForMe(pkt) &&
+		(n.couriers == nil || f.OriginalType != protocol.TypeCourierEnvelope) {
 		return
 	}
 	frame, done := n.reasm.Add(pkt.Sender, f)
@@ -203,6 +207,7 @@ func (n *Node) handleAnnounce(pkt *protocol.Packet, ingress linkKey, outerTTL ui
 	info := n.peerInfoLocked(p)
 	n.mu.Unlock()
 
+	go n.courierFlush(pkt.Sender)
 	if introduce {
 		go func() {
 			if err := n.announce(&ingress); err != nil {

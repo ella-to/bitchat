@@ -113,6 +113,17 @@ type Config struct {
 	// SessionMaxAge triggers a fresh pqXX handshake (new ML-KEM exchange,
 	// post-compromise security) for sessions older than this (default 24h).
 	SessionMaxAge time.Duration
+	// Courier makes this node store envelopes for offline peers and deliver
+	// them when they come back (enable on always-on nodes and relays).
+	Courier bool
+	// DisableCourier stops this node from sending envelopes to offline
+	// peers (messages then wait for a live session instead).
+	DisableCourier bool
+	// CourierTTL is how long our envelopes stay deliverable (default and
+	// maximum 24h).
+	CourierTTL time.Duration
+	// Capabilities are extra announce capability bits (protocol.Cap*).
+	Capabilities uint64
 	// Logger receives debug logs (default: discard).
 	Logger *slog.Logger
 }
@@ -148,6 +159,12 @@ func (c *Config) setDefaults() {
 	if c.MaxSyncItems <= 0 {
 		c.MaxSyncItems = 1000
 	}
+	if c.CourierTTL <= 0 || c.CourierTTL > maxCourierTTL {
+		c.CourierTTL = maxCourierTTL
+	}
+	if c.Courier {
+		c.Capabilities |= protocol.CapCourier
+	}
 	if c.SessionMaxAge <= 0 {
 		c.SessionMaxAge = 24 * time.Hour
 	}
@@ -163,8 +180,10 @@ type PeerInfo struct {
 	Fingerprint string // hex SHA-256 identity fingerprint
 	Online      bool
 	Direct      bool // currently a direct (one-hop) neighbour
-	LastSeen    time.Time
-	HasSession  bool // an established post-quantum session exists
+	// Capabilities advertised by the peer (protocol.CapCourier, CapRelay).
+	Capabilities uint64
+	LastSeen     time.Time
+	HasSession   bool // an established post-quantum session exists
 }
 
 // Node is a mesh participant. All methods are safe for concurrent use.
@@ -198,7 +217,8 @@ type Node struct {
 	transports []transport.Transport
 	seen       *dedup
 	syncs      *syncStore
-	delivered  *dedup // private message IDs already delivered (per sender)
+	couriers   *courierStore // nil unless Config.Courier
+	delivered  *dedup        // private message IDs already delivered (per sender)
 	reasm      *protocol.Reassembler
 	events     *eventQueue
 	stop       chan struct{}
@@ -258,6 +278,9 @@ func New(cfg Config) (*Node, error) {
 		reasm:           protocol.NewReassembler(),
 		events:          newEventQueue(10000),
 		stop:            make(chan struct{}),
+	}
+	if cfg.Courier {
+		n.couriers = newCourierStore()
 	}
 	if n.nickname == "" {
 		n.nickname = "anon" + n.me.String()[:4]
@@ -391,7 +414,7 @@ func (n *Node) Peer(id PeerID) (PeerInfo, bool) {
 }
 
 func (n *Node) peerInfoLocked(p *peer) PeerInfo {
-	info := PeerInfo{ID: p.id, Nickname: p.nickname, Online: p.online, LastSeen: p.lastSeen}
+	info := PeerInfo{ID: p.id, Nickname: p.nickname, Online: p.online, LastSeen: p.lastSeen, Capabilities: p.caps}
 	if p.pub != nil {
 		info.Fingerprint = p.pub.FingerprintHex()
 	}
@@ -606,9 +629,10 @@ func (n *Node) jittered(d time.Duration) time.Duration {
 func (n *Node) buildAnnounce() (*protocol.Packet, error) {
 	n.mu.Lock()
 	a := protocol.Announcement{
-		Nickname:   n.nickname,
-		KEMKey:     n.id.Public().KEMKey(),
-		SigningKey: n.id.Public().SigningKey(),
+		Capabilities: n.cfg.Capabilities,
+		Nickname:     n.nickname,
+		KEMKey:       n.id.Public().KEMKey(),
+		SigningKey:   n.id.Public().SigningKey(),
 	}
 	for _, id := range n.neighborsLocked() {
 		a.Neighbors = append(a.Neighbors, n.addressOfLocked(id))
