@@ -20,19 +20,32 @@ type testNode struct {
 
 func newTestNodes(t *testing.T, net *memory.Network, names ...string) map[string]*testNode {
 	t.Helper()
-	out := map[string]*testNode{}
+	ts := map[string]transport.Transport{}
 	for _, name := range names {
+		ts[name] = net.Endpoint(name)
+	}
+	return newTestNodesWith(t, ts)
+}
+
+func newTestNodesWith(t *testing.T, ts map[string]transport.Transport, opts ...func(*Config)) map[string]*testNode {
+	t.Helper()
+	out := map[string]*testNode{}
+	for name, tr := range ts {
 		id, err := identity.Generate()
 		if err != nil {
 			t.Fatal(err)
 		}
-		n, err := New(Config{
+		cfg := Config{
 			Identity:         id,
 			Nickname:         name,
-			Transports:       []transport.Transport{net.Endpoint(name)},
+			Transports:       []transport.Transport{tr},
 			AnnounceInterval: 2 * time.Second,
 			RelayJitter:      5 * time.Millisecond,
-		})
+		}
+		for _, o := range opts {
+			o(&cfg)
+		}
+		n, err := New(cfg)
 		if err != nil {
 			t.Fatal(err)
 		}

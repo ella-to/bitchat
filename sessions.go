@@ -81,7 +81,7 @@ func (n *Node) sendEncrypted(to PeerID, t protocol.NoisePayloadType, data []byte
 	var outs []outFrame
 	var err error
 	if s.sess != nil {
-		outs, err = n.encryptedFramesLocked(to, s.sess, t, data)
+		outs, err = n.encryptedFramesLocked(to, s.sess, t, data, msgID)
 		if time.Since(s.sess.Created()) > n.cfg.SessionMaxAge {
 			outs = append(outs, n.ensureHandshakeLocked(to, s)...) // refresh keys, keep old session meanwhile
 		}
@@ -98,7 +98,7 @@ func (n *Node) sendEncrypted(to PeerID, t protocol.NoisePayloadType, data []byte
 	return err
 }
 
-func (n *Node) encryptedFramesLocked(to PeerID, sess *noise.Session, t protocol.NoisePayloadType, data []byte) ([]outFrame, error) {
+func (n *Node) encryptedFramesLocked(to PeerID, sess *noise.Session, t protocol.NoisePayloadType, data []byte, msgID string) ([]outFrame, error) {
 	wire := n.addressOfLocked(to)
 	ct, err := sess.Encrypt(associatedData(n.curAddr(), wire), protocol.EncodeNoisePayload(t, data))
 	if err != nil {
@@ -108,7 +108,11 @@ func (n *Node) encryptedFramesLocked(to PeerID, sess *noise.Session, t protocol.
 	if err != nil {
 		return nil, err
 	}
-	return n.directedFramesLocked(pkt, to, t == protocol.NoisePrivateMessage || t == protocol.NoisePrivateFile)
+	var ack *routedAck
+	if msgID != "" && (t == protocol.NoisePrivateMessage || t == protocol.NoisePrivateFile) {
+		ack = &routedAck{msgID: msgID, t: t, data: data}
+	}
+	return n.directedFramesLocked(pkt, to, ack)
 }
 
 // framesLocked encodes pkt and routes it (flooding, or straight to a
@@ -133,7 +137,7 @@ func (n *Node) handshakeFramesLocked(to PeerID, wire PeerID, step uint8, msg []b
 	}
 	var outs []outFrame
 	if firstAttempt {
-		outs, err = n.directedFramesLocked(pkt, to, false)
+		outs, err = n.directedFramesLocked(pkt, to, nil)
 	} else {
 		outs, err = n.framesLocked(pkt) // retries always flood
 	}
@@ -339,7 +343,7 @@ func (n *Node) establishLocked(id PeerID, s *session, outs []outFrame) (*Session
 	n.onSessionLocked(id, sess)
 
 	for _, q := range s.pending {
-		more, err := n.encryptedFramesLocked(id, sess, q.t, q.data)
+		more, err := n.encryptedFramesLocked(id, sess, q.t, q.data, q.msgID)
 		if err != nil {
 			continue
 		}

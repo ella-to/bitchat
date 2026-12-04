@@ -62,7 +62,15 @@ func (n *Node) relay(pkt *protocol.Packet, frame []byte, ingress linkKey) {
 	}
 	out := protocol.WithTTL(frame, ttl-1)
 	n.mu.Lock()
-	outs := n.routeLocked(out, pkt.Recipient, &ingress)
+	var outs []outFrame
+	if len(pkt.Route) > 0 && pkt.Recipient != nil {
+		if o, ok := n.routedNextHopLocked(pkt, ingress); ok {
+			o.frame = out
+			outs = []outFrame{o}
+		}
+	} else {
+		outs = n.routeLocked(out, pkt.Recipient, &ingress)
+	}
 	n.mu.Unlock()
 	if len(outs) == 0 {
 		return
@@ -158,8 +166,15 @@ func (n *Node) handleAnnounce(pkt *protocol.Packet, ingress linkKey, outerTTL ui
 	}
 	wasOnline := p.online
 	nickChanged := p.nickname != "" && p.nickname != a.Nickname
+	if pkt.Timestamp < p.annTS {
+		n.mu.Unlock()
+		return // older than an announce we already processed
+	}
+	p.annTS = pkt.Timestamp
 	p.nickname = a.Nickname
 	p.pub = pub
+	p.neighbors = a.Neighbors
+	p.caps = a.Capabilities
 	p.lastSeen = time.Now()
 	p.online = true
 	introduce := false

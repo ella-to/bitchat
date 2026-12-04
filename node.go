@@ -168,6 +168,10 @@ type Node struct {
 	nextAnn  time.Time
 	// lastIntro rate-limits reply announces per link.
 	lastIntro map[linkKey]time.Time
+	// routedAcks tracks source-routed sends awaiting a delivery receipt;
+	// routeSuppressed disables source routing to a peer for a while.
+	routedAcks      map[string]*routedSend
+	routeSuppressed map[PeerID]time.Time
 	// aliases maps wire addresses to identities (see address.go).
 	aliases map[PeerID]PeerID
 	addr    atomic.Pointer[addrState]
@@ -214,22 +218,24 @@ func New(cfg Config) (*Node, error) {
 	}
 	cfg.setDefaults()
 	n := &Node{
-		cfg:        cfg,
-		id:         cfg.Identity,
-		me:         cfg.Identity.PeerID(),
-		log:        cfg.Logger,
-		nickname:   cfg.Nickname,
-		links:      map[linkKey]*link{},
-		peers:      map[PeerID]*peer{},
-		sessions:   map[PeerID]*session{},
-		lastIntro:  map[linkKey]time.Time{},
-		aliases:    map[PeerID]PeerID{},
-		transports: append([]transport.Transport(nil), cfg.Transports...),
-		seen:       newDedup(4096, 5*time.Minute),
-		delivered:  newDedup(4096, 24*time.Hour),
-		reasm:      protocol.NewReassembler(),
-		events:     newEventQueue(10000),
-		stop:       make(chan struct{}),
+		cfg:             cfg,
+		id:              cfg.Identity,
+		me:              cfg.Identity.PeerID(),
+		log:             cfg.Logger,
+		nickname:        cfg.Nickname,
+		links:           map[linkKey]*link{},
+		peers:           map[PeerID]*peer{},
+		sessions:        map[PeerID]*session{},
+		lastIntro:       map[linkKey]time.Time{},
+		aliases:         map[PeerID]PeerID{},
+		routedAcks:      map[string]*routedSend{},
+		routeSuppressed: map[PeerID]time.Time{},
+		transports:      append([]transport.Transport(nil), cfg.Transports...),
+		seen:            newDedup(4096, 5*time.Minute),
+		delivered:       newDedup(4096, 24*time.Hour),
+		reasm:           protocol.NewReassembler(),
+		events:          newEventQueue(10000),
+		stop:            make(chan struct{}),
 	}
 	if n.nickname == "" {
 		n.nickname = "anon" + n.me.String()[:4]
@@ -580,12 +586,8 @@ func (n *Node) buildAnnounce() (*protocol.Packet, error) {
 		KEMKey:     n.id.Public().KEMKey(),
 		SigningKey: n.id.Public().SigningKey(),
 	}
-	for _, p := range n.peers {
-		if p.direct != nil && p.online {
-			if _, ok := n.links[*p.direct]; ok {
-				a.Neighbors = append(a.Neighbors, p.id)
-			}
-		}
+	for _, id := range n.neighborsLocked() {
+		a.Neighbors = append(a.Neighbors, n.addressOfLocked(id))
 	}
 	n.mu.Unlock()
 	payload, err := a.Encode()
@@ -649,6 +651,7 @@ func (n *Node) maintenance() {
 				}
 			}
 			outs := n.expireHandshakesLocked(now)
+			outs = append(outs, n.expireRoutesLocked(now)...)
 			n.mu.Unlock()
 			n.transmit(outs)
 			if due {
