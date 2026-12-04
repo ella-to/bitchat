@@ -18,3 +18,9 @@ go run ./examples/01-hello-mesh
 | 08 | [identity](08-identity) | seeds, fingerprints, ML-DSA signing, ML-KEM encapsulation | none |
 | 09 | [simulation](09-simulation) | random lossy mesh, delivery rate | none |
 | 10 | [app-data](10-app-data) | your own encrypted protocol on top (JSON request/reply) | none |
+| 11 | [groups](11-groups) | private groups, member removal rotates the key | none |
+| 12 | [geohash-channels](12-geohash-channels) | `#general` and location channels around a position | none |
+| 13 | [offline-courier](13-offline-courier) | message an offline peer, courier delivers later | none |
+| 14 | [voice](14-voice) | push-to-talk burst with a single signature | none |
+| 15 | [privacy](15-privacy) | rotating addresses; friends recognise, strangers can't | none |
+| 16 | [relay](16-relay) | host a WebSocket relay and connect two nodes through it | none (localhost) |
