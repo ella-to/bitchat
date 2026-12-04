@@ -12,6 +12,9 @@ The crypto is the Go standard library (`crypto/mlkem`, `crypto/mldsa`, Go ≥ 1.
 plus `x/crypto/chacha20poly1305`. All of it is pure Go, with no cgo.
 The full wire spec is in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
+**Start here:** [GUIDE.md](GUIDE.md) (Go) · [Android guide](platform/android/GUIDE.md) ·
+[iOS / macOS guide](platform/ios/GUIDE.md) · [examples/](examples) (10 runnable programs)
+
 > Not wire-compatible with classic bitchat. ML-DSA-65 signatures are 3309 bytes,
 > and bitchat's signature slot holds 64. This implementation uses protocol
 > version 3 and its own GATT UUIDs, so the two meshes never connect.
@@ -166,6 +169,7 @@ mobile/            gomobile API for Android and iOS
 platform/android/  Kotlin BLE driver
 platform/ios/      Swift wrapper
 cmd/bitchat/       terminal client
+examples/          runnable examples (most need no hardware)
 docs/PROTOCOL.md   wire protocol specification
 ```
 
