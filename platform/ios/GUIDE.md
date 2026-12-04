@@ -95,6 +95,7 @@ final class ChatModel: ObservableObject {
         }
         do {
             try mesh.start(seed: try SeedStore.load(), nickname: nickname)
+            try mesh.useRelay("wss://relay.example/ws")   // optional internet bridge
         } catch {
             lines.append("error: \(error.localizedDescription)")
         }
@@ -122,14 +123,36 @@ struct ChatView: View {
 }
 ```
 
-## 6. The raw API (without the wrapper)
+## 6. Channels, groups, voice
+
+```swift
+func features(mesh: BitchatMesh, bob: String, carol: String, opusFrames: [Data]) throws {
+    try mesh.join(channel: "general")
+    try mesh.send(channel: "general", "hi all")
+    let here = try mesh.joinNearby(lat: 43.65, lon: -79.38, level: 6)   // cell + 8 neighbours
+    try mesh.send(channel: here, "coffee?")
+
+    let group = try mesh.createGroup("hiking", members: [bob, carol])
+    try mesh.send(group: group, "meet at 7am")
+
+    let voice = try mesh.startVoice(codec: 1)    // public; pass `to:` for private
+    for frame in opusFrames { try voice?.write(frame) }
+    try voice?.close()
+}
+```
+
+## 7. The raw API (without the wrapper)
 
 ```swift
 import Bitchat
 
 var error: NSError?
-let node = MobileNewNode(seed, "ali", &error)!
+let opts = MobileOptions()
+opts.nickname = "ali"
+opts.privacy = false                     // true: rotating addresses
+let node = MobileNewNodeWithOptions(seed, opts, &error)!
 try node.useNativeBLE()
+try node.useRelay("wss://relay.example/ws")
 try node.start(listener)                 // listener: NSObject & MobileListenerProtocol
 
 try node.sendPublic("hello")
