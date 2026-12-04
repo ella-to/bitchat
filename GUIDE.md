@@ -80,6 +80,14 @@ for ev := range node.Events() {
 	case bitchat.SessionEstablished: // e.PeerID, e.Fingerprint, e.HandshakeHash
 	case bitchat.SendFailed:         // e.PeerID, e.MessageID, e.Reason
 	case bitchat.LinkChanged:        // e.Transport, e.Link, e.Up
+
+	case bitchat.ChannelMessage:     // e.Channel, e.From, e.Nickname, e.Text, e.Verified
+	case bitchat.GroupJoined:        // e.Group.ID, e.Group.Name, e.Group.Members
+	case bitchat.GroupUpdated:       // e.Group (new epoch / roster)
+	case bitchat.GroupRemoved:       // e.GroupID
+	case bitchat.GroupMessage:       // e.GroupID, e.From, e.Nickname, e.Text, e.Verified
+	case bitchat.VoiceFrame:         // e.BurstID, e.Seq, e.Codec, e.Frames, e.Private
+	case bitchat.VoiceEnd:           // e.BurstID, e.Verified, e.Packets
 	}
 }
 ```
@@ -108,6 +116,108 @@ node.SetNickname("ali2")
 peer, err := bitchat.ParsePeerID("3099a72dc4793b3d")
 peer := event.From                   // or any event / PeerInfo
 ```
+
+## Offline peers (couriers)
+
+Nothing to do: a private message to a known peer who is offline is sealed
+to their ML-KEM key and stored by courier nodes (relays, or any node with
+`Courier: true`). It is delivered when they come back.
+
+```go
+bitchat.Config{Courier: true}           // this node stores envelopes for others
+
+case bitchat.PrivateMessage:
+	if e.ViaCourier { /* sent while you were away */ }
+```
+
+## Internet relays
+
+```go
+import "ella.to/bitchat/transport/ws"
+
+relay := ws.NewClient("wss://relay.example/ws", ws.ClientConfig{})   // reconnects by itself
+bitchat.New(bitchat.Config{Identity: id, Transports: []transport.Transport{bt, relay}})
+```
+
+Host one (or `go run ./cmd/bitchat-relay -listen :8080`):
+
+```go
+server := ws.NewServer(ws.ServerConfig{MaxConns: 1000, MaxPerIP: 8})
+node, _ := bitchat.New(bitchat.Config{
+	Identity:     id,
+	Nickname:     "relay",
+	Transports:   []transport.Transport{server},
+	Courier:      true,
+	Capabilities: protocol.CapRelay,
+})
+node.Start()
+http.Handle("/ws", server)
+http.ListenAndServe(":8080", nil)
+```
+
+## Groups
+
+```go
+gid, _ := node.CreateGroup("hiking", bob, carol)   // keys go out over PQ sessions
+node.SendGroup(gid, "meet at 7am")
+
+node.AddGroupMembers(gid, dave)                    // creator only, rotates key
+node.RemoveGroupMembers(gid, carol)                // carol can't read new messages
+node.Groups()                                      // []GroupInfo
+
+blob, _ := node.ExportGroups()                     // keys inside: store encrypted
+node.ImportGroups(blob)
+```
+
+## Channels
+
+```go
+import "ella.to/bitchat/geohash"
+
+node.JoinChannel("general")
+node.SendChannel("general", "hi all")
+
+here := bitchat.GeohashChannel(43.65, -79.38, geohash.Neighborhood)  // "geo:dpz83d"
+node.JoinChannel(bitchat.NearbyChannels(43.65, -79.38, geohash.Neighborhood)...)  // cell + 8 around
+node.SendChannel(here, "coffee?")
+
+node.JoinChannel("*")    // everything
+```
+
+Levels: `geohash.Region` (2) · `Province` (4) · `City` (5) · `Neighborhood` (6) · `Block` (7).
+
+## Voice (push-to-talk)
+
+You encode the audio (Opus, …). bitchat moves the frames.
+
+```go
+vs := node.StartVoice(nil, protocol.CodecOpus)   // public, 3 hops
+vs := node.StartVoice(&peer, protocol.CodecOpus) // private, encrypted
+for frame := range opusFrames {
+	vs.Write(frame)
+}
+vs.Close()                                       // final packet signs the whole burst
+
+case bitchat.VoiceFrame:  jitter.Push(e.Seq, e.Frames)
+case bitchat.VoiceEnd:    fmt.Println("authentic:", e.Verified)
+```
+
+## Privacy mode (rotating peer IDs)
+
+```go
+bitchat.Config{Identity: id, Privacy: true}   // PrivacyEpoch defaults to 15 min
+
+node.ID()        // stable identity (share with friends)
+node.Address()   // what is on the air right now (changes every epoch)
+
+// Anyone you have had a session with keeps recognising you.
+blob, _ := node.ExportContacts()   // keep recognition secrets across restarts
+node.ImportContacts(blob)
+```
+
+Strangers show up as `PeerInfo{Anonymous: true}`. Privacy mode turns off
+broadcast signatures and courier envelopes, because both would reveal your
+identity.
 
 ## Peers
 
@@ -174,7 +284,17 @@ bitchat.Config{
 	MaxFrameSize:          512,                // bigger frames are fragmented
 	RelayJitter:           80 * time.Millisecond,
 	HandshakeTimeout:      30 * time.Second,
-	MaxClockSkew:          10 * time.Minute,   // negative disables
+	MaxClockSkew:          10 * time.Minute,   // future skew; negative disables
+	SyncWindow:            30 * time.Minute,   // gossip sync + max packet age
+	SyncInterval:          30 * time.Second,   // negative disables sync
+	RekeyInterval:         10 * time.Minute,   // session key ratchet
+	SessionMaxAge:         24 * time.Hour,     // then a fresh handshake
+	Courier:               false,              // store messages for offline peers
+	DisableCourier:        false,              // never send envelopes
+	Privacy:               false,              // rotating addresses
+	PrivacyEpoch:          15 * time.Minute,
+	VoiceTTL:              3,                  // public voice hops
+	Capabilities:          0,                  // protocol.CapRelay for relays
 	Logger:                slog.Default(),
 }
 ```
@@ -236,16 +356,26 @@ net.Connect("b", "c")       // a ↔ c only through b
 net.Disconnect("a", "b")
 ```
 
+## Stats
+
+```go
+s := node.Stats()   // Links, Peers, OnlinePeers, Sessions, Groups, SyncItems, CourierEnvelopes, …
+```
+
 ## CLI
 
 ```sh
-go run ./cmd/bitchat -nick ali                   # BLE
-go run ./cmd/bitchat -nick ali -ble=false -lan   # LAN
+go run ./cmd/bitchat -nick ali                                # BLE
+go run ./cmd/bitchat -nick ali -ble=false -lan                # LAN
+go run ./cmd/bitchat -nick ali -relay ws://localhost:8080/ws  # relay
+go run ./cmd/bitchat -nick ali -privacy
 ```
 
 ```
 hello                     broadcast
 /msg bob hi               private
+/join general  /c general hi  /geo 43.65 -79.38
+/gcreate hiking bob carol  /groups  /g hiking hi
 /peers  /connect bob  /nick ali  /whoami  /quit
 ```
 
@@ -261,3 +391,5 @@ hello                     broadcast
 | private message overhead | 24 |
 | max message / file | 32 K / 1 M |
 | max hops (TTL) | 7 |
+| courier envelope | ~7.6 K |
+| sync filter (1000 packets) | ~2 K |
