@@ -126,8 +126,13 @@ class MeshService : Service() {
         super.onCreate()
         startForeground(1, notification())
 
-        node = Mobile.newNode(SeedStore.load(this), "ali")
+        val opts = Options().apply {
+            nickname = "ali"
+            privacy = false          // true: rotating addresses
+        }
+        node = Mobile.newNodeWithOptions(SeedStore.load(this), opts)
         node.useDriver(BitchatBleDriver(this))
+        node.useRelay("wss://relay.example/ws")   // optional: internet bridge
         node.start(MeshListener)
     }
 
@@ -172,6 +177,17 @@ object MeshListener : Listener {
     override fun onData(peerID: String, data: ByteArray) {}
     override fun onSendFailed(peerID: String, messageID: String, reason: String) {}
     override fun onLink(transport: String, link: String, up: Boolean) {}
+    override fun onChannelMessage(channel: String, messageID: String, peerID: String, nickname: String, text: String, timestampMs: Long, verified: Boolean) {
+        messages.update { it + "[#$channel] <$nickname> $text" }
+    }
+    override fun onGroupMessage(groupID: String, messageID: String, peerID: String, nickname: String, text: String, timestampMs: Long, verified: Boolean) {
+        messages.update { it + "[group] <$nickname> $text" }
+    }
+    override fun onGroupEvent(groupID: String, kind: String, name: String) {}   // joined | updated | removed
+    override fun onVoiceFrame(burstID: String, peerID: String, nickname: String, seq: Long, index: Long, codec: Long, frame: ByteArray, isPrivate: Boolean) {
+        // push into your Opus decoder / jitter buffer ordered by (seq, index)
+    }
+    override fun onVoiceEnd(burstID: String, peerID: String, verified: Boolean, isPrivate: Boolean) {}
 }
 ```
 
@@ -206,10 +222,31 @@ fun peers(node: Node): List<Peer> {
 }
 ```
 
+## Channels, groups, voice
+
+```kotlin
+node.joinChannel("general")
+node.sendChannel("general", "hi all")
+val here = node.joinNearby(43.65, -79.38, 6)       // "geo:dpz83d" + 8 neighbours
+node.sendChannel(here, "coffee?")
+
+val gid = node.createGroup("hiking", "$bobId,$carolId")
+node.sendGroup(gid, "meet at 7am")
+node.removeGroupMembers(gid, carolId)              // rotates the key
+saveEncrypted("groups", node.exportGroups())       // and importGroups() on start
+
+val voice = node.startVoice("", 1)                 // "" = public, 1 = Opus
+opusFrames.forEach { voice.write(it) }
+voice.close()
+```
+
 ## Also
 
 ```kotlin
 node.useLAN("")                   // add Wi-Fi multicast next to BLE
+node.useRelay("wss://host/ws")    // add an internet relay (auto-reconnects)
+node.statsJSON()                  // counters
+node.exportContacts()             // privacy-mode contacts: persist encrypted
 node.peerID()                     // "3099a72dc4793b3d"
 node.fingerprint()                // show for verification
 Mobile.ServiceUUID                // GATT IDs the driver uses
