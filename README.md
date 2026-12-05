@@ -27,7 +27,10 @@ The full wire spec is in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 | Channels | **named and geohash location channels** |
 | Voice | **push-to-talk** bursts (codec-agnostic, one signature per burst) |
 | Privacy | **rotating peer IDs**: identity never on air; contacts still recognise you |
-| Internet | **public relays** over WebSocket bridge meshes worldwide ([cmd/bitchat-relay](cmd/bitchat-relay)) |
+| Internet | **public relays** over WebSocket bridge meshes worldwide ([cmd/bitchat-relay](cmd/bitchat-relay)); **transparent** relays spend no hops |
+| Reach | **configurable hop limit** (1–255, `Config.TTL` / `SetTTL`), honoured by flooding *and* gossip sync |
+| Contacts | **pinned identities** (`AddPeer`): verified out of band, impostor keys rejected, messages held until keys are known |
+| Carry | couriers' envelopes and gossip items **survive restarts** (`ExportCarried` / `ImportCarried`) |
 
 > Not wire-compatible with classic bitchat. ML-DSA-65 signatures are 3309 bytes,
 > and bitchat's signature slot holds 64. This implementation uses protocol
@@ -89,7 +92,10 @@ msgID, _ := node.SendPrivate(peerID, "hello, post-quantum")   // handshakes auto
 
 Other calls: `SendPublicFile`, `SendPrivateFile`, `SendData` (opaque encrypted
 bytes), `SendReadReceipt`, `Connect`, `Peers`, `SetNickname`, `Fingerprint`,
-`CreateGroup`/`SendGroup`, `JoinChannel`/`SendChannel`, `StartVoice`, `Stats`.
+`CreateGroup`/`SendGroup`/`SendGroupFile`, `JoinChannel`/`SendChannel`,
+`StartVoice`, `Stats`, `SetTTL`, `AddPeer`/`PeerIdentity`,
+`ExportCarried`/`ImportCarried`, and `Send*ID` variants taking the caller's
+message ID (idempotent resends).
 
 ## CLI
 

@@ -155,6 +155,25 @@ http.Handle("/ws", server)
 http.ListenAndServe(":8080", nil)
 ```
 
+## Hops, pinned contacts, carried messages
+
+```go
+bitchat.Config{TTL: 3}                    // messages travel at most 3 radio hops
+node.SetTTL(15)                           // change it at runtime (re-announces)
+
+node.AddPeer(pub, "bob")                  // pin keys verified out of band (QR code)
+pub, ok := node.PeerIdentity(peer)        // ... and persist them for next time
+
+node.SendPrivateID(peer, myID, "hi")      // resend with the same ID: receivers dedupe
+node.SendGroupFile(gid, "a.jpg", "image/jpeg", data)   // case bitchat.GroupFileReceived
+
+blob, _ := node.ExportCarried()           // envelopes + gossip held for others
+node.ImportCarried(blob)                  // before Start, after a restart
+```
+
+Relays: `bitchat.Config{Transparent: true}` forwards without spending hops
+(`bitchat-relay -transparent`, the default).
+
 ## Groups
 
 ```go

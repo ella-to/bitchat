@@ -44,7 +44,7 @@ ML-DSA signatures use FIPS 204 context strings for domain separation:
 offset size field
 0      1    version        = 3
 1      1    type           (see §3)
-2      1    ttl            hops remaining; originators use 7
+2      1    ttl            hops remaining; originators use their hop limit (default 7, §4)
 3      8    timestamp      ms since Unix epoch
 11     1    flags          0x01 HAS_RECIPIENT, 0x02 HAS_SIGNATURE,
                            0x04 IS_COMPRESSED, 0x08 HAS_ROUTE
@@ -86,9 +86,11 @@ offset size field
 | 0x21 | requestSync     | one hop    | no          | GCS filter (§11) |
 | 0x22 | fileTransfer    | broadcast  | default yes | File TLV (§8) |
 | 0x25 | groupMessage    | broadcast  | default yes | group ciphertext (§13) |
+| 0x26 | groupFile       | broadcast  | default yes | group ciphertext of a File TLV (§13) |
 | 0x29 | voiceFrame      | broadcast  | final only  | voice packet (§15) |
 | 0x2C | announceV2      | broadcast  | never       | identity-free presence (§16) |
 | 0x2D | channelMessage  | broadcast  | default yes | channel TLV (§14) |
+| 0x2E | syncData        | one hop    | no          | one stored frame (§11) |
 
 Timestamps: packets more than 10 minutes in the future or older than the
 sync window (30 minutes) are dropped; duplicate suppression remembers frame
@@ -105,10 +107,20 @@ TLV entries `type u8 || length u16 || value`. Unknown types are ignored.
 | 0x03 | signingKey   | ML-DSA-65 public key, 1952 B (required) |
 | 0x04 | neighbors    | n × 8-byte peer IDs of direct neighbours (≤ 16) |
 | 0x05 | capabilities | big-endian bitfield: 0x1 courier, 0x2 relay |
+| 0x06 | ttl          | u8: the hop limit the sender originates packets with (absent = 7) |
 
 Receivers verify `peerID(kemKey, signingKey) == senderID` and the signature.
-An announce received with `ttl == 7` came from a direct neighbour; the
-receiver records that link for directed routing. A signed announce with
+An announce received with `ttl` equal to its originator's hop limit (TLV
+0x06, default 7) came from a direct neighbour; the receiver records that
+link for directed routing. Nodes choose their hop limit (1 reaches direct
+neighbours only); the signed TLV keeps direct-neighbour detection exact.
+
+Applications may pin a peer's identity learned out of band (e.g. a QR code
+carrying its fingerprint). A pinned peer's keys never change: an announce,
+handshake or courier envelope for its ID with other keys is rejected.
+Signed broadcasts from senders whose keys are not known yet are held back
+(bounded, 10 minutes) and processed once the keys arrive, instead of being
+surfaced unverified. A signed announce with
 keys is ~6.5 KB (14 fragments), so the default interval is 30 s; nodes also
 announce on every new link and in reply to a newly discovered neighbour.
 
@@ -236,8 +248,10 @@ routing to that peer for 60 s; handshake retries always flood.
 
 ## 11. Gossip sync
 
-Nodes keep recent broadcast frames (public, channel and group messages, and
-the newest announce per sender) for 30 minutes, up to 1000 items. On every
+Nodes keep recent broadcast frames (public, channel and group messages and
+files, and the newest announce per sender) for the sync window (default 30
+minutes), up to 1000 items / 16 MiB, each **with the TTL it arrived with**
+(for reassembled packets, the TTL of their fragments). On every
 new link and every 30 s they send each neighbour a `requestSync` (TTL 1)
 whose payload is a Golomb-coded set of the frame IDs they hold:
 
@@ -247,9 +261,14 @@ h(id) = BE64(id[0:8]) mod (N << P), sorted, delta-encoded, Golomb-Rice parameter
 ```
 
 The neighbour answers (at most every 5 s per link) on that link only with
-up to 200 items / 256 KiB that are not in the filter, announces first,
-re-emitted with TTL 1 so they never flood. 1000 IDs ≈ 2 KB, false positive
-rate 1/16384.
+up to 200 items / 256 KiB that are not in the filter (an item larger than
+that goes alone), announces first. Each item travels inside a `syncData`
+packet (TTL 1, never relayed) whose payload is the stored frame with its
+TTL lowered by one, the hop it just made (a transparent relay, §17, serves
+it unchanged). Items with TTL ≤ 1 are not served, so gossip never carries a
+packet further than its originator's hop limit. The receiver processes the
+inner frame as if it had arrived over the air and stores it, but does not
+flood it live. 1000 IDs ≈ 2 KB, false positive rate 1/16384.
 
 ## 12. Couriers (store and forward)
 
@@ -264,11 +283,20 @@ k       = HKDF-SHA256(ss, info = "bitchat-pq/v1/courier" || id || sender || reci
 
 The packet uses the sender's and recipient's **stable identities** and is
 signed by the sender (the included keys let anyone verify it). Nodes with the
-courier capability verify and store deposits for offline recipients (caps:
-32 per recipient, 64 per sender, 2048 / 32 MiB total) and, when the
-recipient announces, send `courierEnvelope` deliveries
-(`0x02 || deposit frame`, routed like any directed packet), up to 3 times.
-Recipients deduplicate by envelope ID and message ID.
+courier capability verify and store deposits (caps: 32 per recipient, 64
+per sender, 2048 / 32 MiB total) and, when the recipient announces, send
+`courierEnvelope` deliveries (`0x02 || deposit frame`, routed like any
+directed packet), up to 3 times. A deposit for a recipient that looks online
+is still kept, for a single delivery at its next announce ("online" lags
+behind someone walking away). Recipients deduplicate by envelope ID and
+message ID.
+
+Senders deposit when the recipient is known but offline, and also when a
+handshake with a peer that looked online fails three times. Delivery and
+read receipts may travel in envelopes too, so a message delivered by a
+courier is still acknowledged. Couriers' holdings can be exported and
+restored across restarts, so phones keep carrying messages for others even
+if the OS kills the app.
 
 ## 13. Groups
 
@@ -288,6 +316,10 @@ groupMessage payload = groupID [16] || epoch u32 || nonce [24] ||
 Group messages are flooded, ML-DSA signed by default, and kept in gossip
 sync so members catch up through any node. Receivers keep the previous
 epoch's key for late messages.
+
+`groupFile` (0x26) carries a File TLV (§8) the same way, with
+`ad = "bitchat-pq/v1/group-file" || groupID || epoch || senderAddress`, so a
+file can never be replayed as a message or vice versa.
 
 ## 14. Channels
 
@@ -335,8 +367,16 @@ disabled in privacy mode because they would reveal the identity.
 
 Relays are ordinary nodes reachable over WebSocket (`/ws`, one binary
 message = one frame); clients and other relays dial them and each
-connection is a link. They advertise the relay capability (0x2) and usually
-act as couriers. Relays need no trust: they see addresses and timing, but
+connection is a link. They advertise the relay capability (0x2) and usually act as couriers.
+
+A **transparent** relay forwards frames with their TTL unchanged, so peers
+connected to it see each other as direct neighbours and their hop limits
+only count radio hops. Duplicate suppression still stops loops. A routed
+packet reaching a transparent relay (which senders do not list in routes)
+goes to the furthest hop of its route, or its recipient, that is the relay's
+direct neighbour. Clients mark relay links as hubs and do not answer each
+newly seen peer behind a hub with their own announce (newcomers get
+announces through gossip sync), which would otherwise storm every client. Relays need no trust: they see addresses and timing, but
 private payloads are end-to-end encrypted and public ones are signed.
 Servers enforce connection caps (total, per IP), a 64 KiB frame limit and
 per-connection rate limits.
