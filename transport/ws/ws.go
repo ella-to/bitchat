@@ -360,7 +360,7 @@ func (c *Client) run() {
 	backoff := c.cfg.MinBackoff
 	for c.ctx.Err() == nil {
 		dctx, cancel := context.WithTimeout(c.ctx, 15*time.Second)
-		conn, _, err := websocket.Dial(dctx, c.url, &websocket.DialOptions{HTTPHeader: c.cfg.Header})
+		conn, _, err := websocket.Dial(dctx, c.url, dialOptions(c.cfg))
 		cancel()
 		if err != nil {
 			select {
