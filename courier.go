@@ -183,6 +183,11 @@ func (n *Node) handleDeposit(pkt *protocol.Packet, frame []byte, delivered bool)
 		return
 	}
 	n.mu.Lock()
+	if n.keyConflictLocked(sender, senderPub) {
+		n.mu.Unlock()
+		n.log.Debug("drop courier envelope: keys differ from the pinned peer's", "from", sender)
+		return
+	}
 	p := n.peers[sender]
 	if p == nil {
 		if len(n.peers) >= maxPeers {
@@ -195,6 +200,7 @@ func (n *Node) handleDeposit(pkt *protocol.Packet, frame []byte, delivered bool)
 		p.pub = senderPub
 	}
 	n.mu.Unlock()
+	n.releaseParked(sender)
 	n.handleNoisePayload(sender, t, data, time.UnixMilli(int64(pkt.Timestamp)), true)
 }
 

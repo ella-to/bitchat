@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"ella.to/bitchat/identity"
 	"ella.to/bitchat/noise"
 	"ella.to/bitchat/protocol"
 )
@@ -218,7 +219,12 @@ func (n *Node) handleHandshake(pkt *protocol.Packet) {
 		s.hs = nil
 	}
 	// rebind moves the session to the authenticated identity.
-	rebind := func(proven PeerID) bool {
+	rebind := func(remote *identity.PublicIdentity) bool {
+		proven := remote.PeerID()
+		if n.keyConflictLocked(proven, remote) {
+			fail("identity", errors.New("handshake identity differs from the pinned peer's"))
+			return false
+		}
 		id, ok := n.authenticateLocked(from, proven)
 		if !ok {
 			fail("identity", errors.New("handshake identity does not match address"))
@@ -272,7 +278,7 @@ func (n *Node) handleHandshake(pkt *protocol.Packet) {
 			fail("read2", err)
 			break
 		}
-		if !rebind(hs.RemoteIdentity().PeerID()) {
+		if !rebind(hs.RemoteIdentity()) {
 			break
 		}
 		out, err := hs.WriteMessage(nil)
@@ -291,7 +297,7 @@ func (n *Node) handleHandshake(pkt *protocol.Packet) {
 			fail("read3", err)
 			break
 		}
-		if !rebind(hs.RemoteIdentity().PeerID()) {
+		if !rebind(hs.RemoteIdentity()) {
 			break
 		}
 		out, err := hs.WriteMessage(nil)
@@ -318,6 +324,7 @@ func (n *Node) handleHandshake(pkt *protocol.Packet) {
 	n.transmit(outs)
 	if established != nil {
 		n.events.push(*established)
+		n.releaseParked(established.PeerID)
 	}
 }
 

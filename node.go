@@ -58,6 +58,9 @@ const (
 func (n *Node) evictPeerLocked() {
 	var victim *peer
 	for _, p := range n.peers {
+		if p.pinned {
+			continue
+		}
 		if victim == nil || (!p.online && victim.online) ||
 			(p.online == victim.online && p.lastSeen.Before(victim.lastSeen)) {
 			victim = p
@@ -258,7 +261,10 @@ type Node struct {
 	// aliases maps wire addresses to identities (see address.go).
 	aliases map[PeerID]PeerID
 	addr    atomic.Pointer[addrState]
-	ttl     atomic.Uint32 // hop limit of originated packets (Config.TTL)
+	// parked holds signed broadcasts waiting for their sender's keys.
+	parked      map[PeerID][]parkedPacket
+	parkedCount int
+	ttl         atomic.Uint32 // hop limit of originated packets (Config.TTL)
 
 	transports []transport.Transport
 	seen       *dedup
@@ -292,6 +298,7 @@ type peer struct {
 	caps      uint64
 	neighbors []PeerID // from the peer's last announce (topology)
 	annTS     uint64   // timestamp of the newest announce seen
+	pinned    bool     // added with AddPeer: never forgotten, keys fixed
 }
 
 // New creates a node. Call Start to begin operating.
@@ -314,6 +321,7 @@ func New(cfg Config) (*Node, error) {
 		sessions:        map[PeerID]*session{},
 		lastIntro:       map[linkKey]time.Time{},
 		aliases:         map[PeerID]PeerID{},
+		parked:          map[PeerID][]parkedPacket{},
 		groups:          map[GroupID]*group{},
 		channels:        map[string]bool{},
 		bursts:          map[burstKey]*burstState{},
@@ -802,7 +810,7 @@ func (n *Node) maintenance() {
 					delete(n.peers, id) // anonymous presence that went away
 					continue
 				}
-				if !p.online && now.Sub(p.lastSeen) > forgetPeerAfter {
+				if !p.online && !p.pinned && now.Sub(p.lastSeen) > forgetPeerAfter {
 					if s := n.sessions[id]; s == nil || (s.sess == nil && len(s.pending) == 0) {
 						delete(n.peers, id)
 						delete(n.sessions, id)

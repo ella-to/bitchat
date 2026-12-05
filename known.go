@@ -1,0 +1,160 @@
+package bitchat
+
+import (
+	"errors"
+	"time"
+
+	"ella.to/bitchat/identity"
+	"ella.to/bitchat/protocol"
+)
+
+// Known peers and held-back packets.
+//
+// An application that verified a contact out of band (a QR code, a saved
+// address book) pins the contact's public identity with AddPeer. Pinned
+// peers are never forgotten or evicted, couriers can seal envelopes to them
+// before their first announce, and their signatures verify immediately.
+// Anything claiming a pinned peer's ID with different keys (an announce, a
+// handshake, a courier envelope) is rejected.
+//
+// Signed broadcasts from a sender whose keys this node does not know yet
+// cannot be verified. Instead of surfacing them unverified, the node holds
+// them back (bounded) and replays them once the sender's keys arrive (an
+// announce, AddPeer, a handshake or a courier envelope).
+
+const (
+	maxParkedTotal     = 512
+	maxParkedPerSender = 64
+	parkedLifetime     = 10 * time.Minute
+)
+
+type parkedPacket struct {
+	pkt     *protocol.Packet
+	frame   []byte
+	ingress linkKey
+	ttl     uint8
+	at      time.Time
+}
+
+// AddPeer pins a peer's public identity learned out of band. nickname is
+// used until the peer announces its own. It returns the peer's ID.
+func (n *Node) AddPeer(pub *identity.PublicIdentity, nickname string) (PeerID, error) {
+	if pub == nil {
+		return PeerID{}, errors.New("bitchat: nil identity")
+	}
+	id := pub.PeerID()
+	if id == n.me {
+		return id, errors.New("bitchat: cannot add self")
+	}
+	n.mu.Lock()
+	p := n.peers[id]
+	if p != nil && p.pub != nil && !p.pub.Equal(pub) {
+		n.mu.Unlock()
+		return id, errors.New("bitchat: a different identity already uses this peer ID")
+	}
+	if p == nil {
+		if len(n.peers) >= maxPeers {
+			n.evictPeerLocked()
+		}
+		p = &peer{id: id}
+		n.peers[id] = p
+	}
+	p.pub, p.pinned = pub, true
+	if p.nickname == "" {
+		p.nickname = nickname
+	}
+	n.mu.Unlock()
+	n.releaseParked(id)
+	return id, nil
+}
+
+// RemovePeer unpins a peer added with AddPeer; it is then forgotten like
+// any other peer once it goes away.
+func (n *Node) RemovePeer(id PeerID) {
+	n.mu.Lock()
+	if p := n.peers[id]; p != nil {
+		p.pinned = false
+	}
+	n.mu.Unlock()
+}
+
+// PeerIdentity returns a known peer's public identity, e.g. to persist it
+// and pin it with AddPeer after a restart.
+func (n *Node) PeerIdentity(id PeerID) (*identity.PublicIdentity, bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	p := n.peers[id]
+	if p == nil || p.pub == nil {
+		return nil, false
+	}
+	return p.pub, true
+}
+
+// keyConflictLocked reports whether pub claims the ID of a pinned peer
+// whose keys differ.
+func (n *Node) keyConflictLocked(id PeerID, pub *identity.PublicIdentity) bool {
+	p := n.peers[id]
+	return p != nil && p.pinned && p.pub != nil && !p.pub.Equal(pub)
+}
+
+// heldBackTypes are the signed broadcasts that wait for the sender's keys.
+func heldBackType(t protocol.MessageType) bool {
+	switch t {
+	case protocol.TypeMessage, protocol.TypeFileTransfer, protocol.TypeGroupMessage,
+		protocol.TypeChannelMessage, protocol.TypeGroupFile:
+		return true
+	}
+	return false
+}
+
+// park holds back a signed broadcast whose sender's keys are unknown. It
+// reports whether the packet was held.
+func (n *Node) park(pkt *protocol.Packet, ingress linkKey, ttl uint8, frame []byte) bool {
+	if !heldBackType(pkt.Type) || !pkt.IsBroadcast() || len(pkt.Signature) == 0 {
+		return false
+	}
+	now := time.Now()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	id := n.resolveLocked(pkt.Sender)
+	if p := n.peers[id]; p != nil && p.pub != nil {
+		return false
+	}
+	n.expireParkedLocked(now)
+	if n.parkedCount >= maxParkedTotal || len(n.parked[id]) >= maxParkedPerSender {
+		return true // dropped: unverifiable and over the limit
+	}
+	n.parked[id] = append(n.parked[id], parkedPacket{pkt: pkt, frame: frame, ingress: ingress, ttl: ttl, at: now})
+	n.parkedCount++
+	return true
+}
+
+func (n *Node) expireParkedLocked(now time.Time) {
+	for id, ps := range n.parked {
+		kept := ps[:0]
+		for _, p := range ps {
+			if now.Sub(p.at) < parkedLifetime {
+				kept = append(kept, p)
+			}
+		}
+		n.parkedCount -= len(ps) - len(kept)
+		if len(kept) == 0 {
+			delete(n.parked, id)
+		} else {
+			n.parked[id] = kept
+		}
+	}
+}
+
+// releaseParked replays packets held back for a sender whose keys just
+// became known.
+func (n *Node) releaseParked(id PeerID) {
+	n.mu.Lock()
+	ps := n.parked[id]
+	delete(n.parked, id)
+	n.parkedCount -= len(ps)
+	n.mu.Unlock()
+	for _, p := range ps {
+		n.handle(p.pkt, p.ingress, p.ttl, p.frame)
+	}
+}

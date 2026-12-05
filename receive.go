@@ -103,6 +103,9 @@ func (n *Node) relay(pkt *protocol.Packet, frame []byte, ingress linkKey) {
 // handle processes a packet locally. outerTTL is the TTL of the frame as
 // it arrived on the link (for reassembled packets, that of the fragment).
 func (n *Node) handle(pkt *protocol.Packet, ingress linkKey, outerTTL uint8, frame []byte) {
+	if n.park(pkt, ingress, outerTTL, frame) {
+		return // signed by a sender whose keys we do not know yet
+	}
 	switch pkt.Type {
 	case protocol.TypeFragment:
 		n.handleFragment(pkt, ingress, outerTTL)
@@ -198,10 +201,18 @@ func (n *Node) handleAnnounce(pkt *protocol.Packet, ingress linkKey, outerTTL ui
 		n.log.Debug("drop announce with bad signature", "from", pkt.Sender)
 		return
 	}
+	n.mu.Lock()
+	if n.keyConflictLocked(pkt.Sender, pub) {
+		n.mu.Unlock()
+		n.log.Debug("drop announce: keys differ from the pinned peer's", "from", pkt.Sender)
+		return
+	}
+	n.mu.Unlock()
 	n.syncs.add(pkt, frame)
 	// Announces older than PeerTimeout (e.g. from gossip sync) teach us
 	// keys and nicknames but do not mark the peer online.
 	fresh := time.Since(time.UnixMilli(int64(pkt.Timestamp))) <= n.cfg.PeerTimeout
+	defer n.releaseParked(pkt.Sender)
 
 	n.mu.Lock()
 	p := n.peers[pkt.Sender]
