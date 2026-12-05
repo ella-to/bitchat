@@ -392,7 +392,16 @@ func (n *Node) expireHandshakesLocked(now time.Time) []outFrame {
 			outs = append(outs, n.startHandshakeLocked(id, s)...)
 			continue
 		}
+		// The peer is unreachable now: hand what can travel sealed to
+		// couriers, which deliver it when the peer comes back.
 		for _, q := range s.pending {
+			if n.canCourierLocked(id, q.t) {
+				more, err := n.courierDepositLocked(id, q.t, q.data)
+				if err == nil {
+					outs = append(outs, more...)
+					continue
+				}
+			}
 			if q.msgID != "" {
 				n.events.push(SendFailed{PeerID: id, MessageID: q.msgID, Reason: "no session could be established"})
 			}
@@ -496,15 +505,17 @@ func (n *Node) handleNoisePayload(from PeerID, t protocol.NoisePayloadType, data
 	}
 }
 
-// ackDelivered sends a delivery receipt when the sender is reachable.
+// ackDelivered sends a delivery receipt: over the session when the sender
+// is reachable, otherwise sealed to couriers if we know its keys.
 func (n *Node) ackDelivered(to PeerID, id string) {
 	n.mu.Lock()
 	p := n.peers[to]
 	online := p != nil && p.online
 	s := n.sessions[to]
 	hasSession := s != nil && s.sess != nil
+	courier := n.canCourierLocked(to, protocol.NoiseDelivered)
 	n.mu.Unlock()
-	if online || hasSession {
+	if online || hasSession || courier {
 		_ = n.sendEncrypted(to, protocol.NoiseDelivered, []byte(id), "")
 	}
 }

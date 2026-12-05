@@ -43,18 +43,26 @@ var errNoCourierKey = errors.New("bitchat: recipient key unknown")
 func courierPayload(t protocol.NoisePayloadType) bool {
 	switch t {
 	case protocol.NoisePrivateMessage, protocol.NoisePrivateFile, protocol.NoiseAppData,
-		protocol.NoiseGroupInvite, protocol.NoiseGroupUpdate:
+		protocol.NoiseGroupInvite, protocol.NoiseGroupUpdate,
+		protocol.NoiseDelivered, protocol.NoiseReadReceipt:
 		return true
 	}
 	return false
 }
 
 func (n *Node) shouldUseCourierLocked(to PeerID, t protocol.NoisePayloadType) bool {
+	p := n.peers[to]
+	return n.canCourierLocked(to, t) && !p.online
+}
+
+// canCourierLocked reports whether a payload for to may travel sealed in a
+// courier envelope (we know to's keys).
+func (n *Node) canCourierLocked(to PeerID, t protocol.NoisePayloadType) bool {
 	if n.cfg.DisableCourier || !courierPayload(t) {
 		return false
 	}
 	p := n.peers[to]
-	return p != nil && p.pub != nil && !p.online
+	return p != nil && p.pub != nil
 }
 
 func courierKey(ss []byte, env *protocol.CourierEnvelope, from, to PeerID) []byte {
@@ -106,7 +114,7 @@ func (n *Node) courierDepositLocked(to PeerID, t protocol.NoisePayloadType, data
 	}
 	if n.couriers != nil {
 		if frame, err := pkt.Marshal(); err == nil {
-			n.couriers.add(to, n.me, env.ID, frame, time.UnixMilli(int64(env.Expiry)))
+			n.couriers.add(to, n.me, env.ID, frame, time.UnixMilli(int64(env.Expiry)), false)
 		}
 	}
 	n.log.Debug("courier deposit", "to", to, "bytes", len(payload))
@@ -160,9 +168,11 @@ func (n *Node) handleDeposit(pkt *protocol.Packet, frame []byte, delivered bool)
 		p := n.peers[recipient]
 		online := p != nil && p.online
 		n.mu.Unlock()
-		if !online {
-			n.couriers.add(recipient, sender, env.ID, frame, expiry)
-		}
+		// A recipient that looks online probably gets the flooded envelope
+		// directly, but "online" lags behind someone walking away (and
+		// senders fall back to couriers exactly when a peer stopped
+		// answering): keep it for a single safety redelivery.
+		n.couriers.add(recipient, sender, env.ID, frame, expiry, online)
 		return
 	}
 
@@ -254,7 +264,9 @@ func newCourierStore() *courierStore {
 	return &courierStore{byRcpt: map[PeerID][]*courierItem{}, bySender: map[PeerID]int{}, ids: map[[16]byte]bool{}}
 }
 
-func (s *courierStore) add(rcpt, sender PeerID, id [16]byte, frame []byte, expiry time.Time) {
+// add stores an envelope. lastChance keeps it for one delivery attempt
+// only, at the recipient's next announce.
+func (s *courierStore) add(rcpt, sender PeerID, id [16]byte, frame []byte, expiry time.Time, lastChance bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.expireLocked(time.Now())
@@ -262,7 +274,11 @@ func (s *courierStore) add(rcpt, sender PeerID, id [16]byte, frame []byte, expir
 		s.total >= courierMaxTotal || s.bytes+len(frame) > courierMaxBytes {
 		return
 	}
-	s.byRcpt[rcpt] = append(s.byRcpt[rcpt], &courierItem{id: id, sender: sender, frame: append([]byte(nil), frame...), expiry: expiry})
+	it := &courierItem{id: id, sender: sender, frame: append([]byte(nil), frame...), expiry: expiry}
+	if lastChance {
+		it.deliveries = courierMaxDeliveries - 1
+	}
+	s.byRcpt[rcpt] = append(s.byRcpt[rcpt], it)
 	s.ids[id] = true
 	s.bySender[sender]++
 	s.total++
