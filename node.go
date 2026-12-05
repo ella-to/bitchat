@@ -530,10 +530,30 @@ func (n *Node) SendPublicFile(name, mime string, data []byte) (string, error) {
 // one is negotiated first (the message is queued meanwhile). The returned
 // ID is echoed in Delivered / ReadReceipt events.
 func (n *Node) SendPrivate(to PeerID, text string) (string, error) {
+	return n.SendPrivateID(to, newMessageID(), text)
+}
+
+// MaxMessageIDLen bounds caller-chosen message and file IDs.
+const MaxMessageIDLen = 64
+
+func validMessageID(id string) error {
+	if id == "" || len(id) > MaxMessageIDLen || !utf8.ValidString(id) {
+		return errors.New("bitchat: invalid message ID")
+	}
+	return nil
+}
+
+// SendPrivateID is SendPrivate with a caller-chosen message ID, so an
+// application can resend a message idempotently (receivers acknowledge
+// and deduplicate by ID).
+func (n *Node) SendPrivateID(to PeerID, msgID, text string) (string, error) {
 	if len(text) == 0 || len(text) > MaxMessageLen || !utf8.ValidString(text) {
 		return "", errors.New("bitchat: invalid message")
 	}
-	m := protocol.PrivateMessage{ID: newMessageID(), Content: text}
+	if err := validMessageID(msgID); err != nil {
+		return "", err
+	}
+	m := protocol.PrivateMessage{ID: msgID, Content: text}
 	b, err := m.Encode()
 	if err != nil {
 		return "", err
@@ -543,7 +563,15 @@ func (n *Node) SendPrivate(to PeerID, text string) (string, error) {
 
 // SendPrivateFile sends an end-to-end encrypted file.
 func (n *Node) SendPrivateFile(to PeerID, name, mime string, data []byte) (string, error) {
-	f := protocol.File{ID: newMessageID(), Name: name, MIME: mime, Content: data}
+	return n.SendPrivateFileID(to, newMessageID(), name, mime, data)
+}
+
+// SendPrivateFileID is SendPrivateFile with a caller-chosen file ID.
+func (n *Node) SendPrivateFileID(to PeerID, fileID, name, mime string, data []byte) (string, error) {
+	if err := validMessageID(fileID); err != nil {
+		return "", err
+	}
+	f := protocol.File{ID: fileID, Name: name, MIME: mime, Content: data}
 	b, err := f.Encode()
 	if err != nil {
 		return "", err

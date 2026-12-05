@@ -182,32 +182,76 @@ func (n *Node) Groups() []GroupInfo {
 
 // SendGroup sends a message to a group and returns its ID.
 func (n *Node) SendGroup(id GroupID, text string) (string, error) {
+	return n.SendGroupID(id, newMessageID(), text)
+}
+
+// SendGroupID is SendGroup with a caller-chosen message ID (e.g. to resend
+// a message idempotently; receivers' applications deduplicate by ID).
+func (n *Node) SendGroupID(id GroupID, msgID, text string) (string, error) {
 	if len(text) == 0 || len(text) > MaxMessageLen || !utf8.ValidString(text) {
 		return "", errors.New("bitchat: invalid message")
 	}
-	n.mu.Lock()
-	g := n.groups[id]
-	if g == nil {
-		n.mu.Unlock()
-		return "", errors.New("bitchat: unknown group")
+	if err := validMessageID(msgID); err != nil {
+		return "", err
 	}
-	key, epoch := g.key, g.state.Epoch
-	n.mu.Unlock()
-
-	m := protocol.PrivateMessage{ID: newMessageID(), Content: text}
+	m := protocol.PrivateMessage{ID: msgID, Content: text}
 	pt, err := m.Encode()
 	if err != nil {
 		return "", err
 	}
-	gc := protocol.GroupCiphertext{Group: id, Epoch: epoch}
-	rand.Read(gc.Nonce[:])
-	aead, _ := chacha20poly1305.NewX(key)
-	gc.Ciphertext = aead.Seal(nil, gc.Nonce[:], pt, groupAD(id, epoch, n.curAddr()))
-	pkt, err := n.newPacket(protocol.TypeGroupMessage, nil, gc.Encode(), !n.cfg.DisableMessageSigning)
+	return m.ID, n.sendGroupSealed(id, protocol.TypeGroupMessage, pt)
+}
+
+// SendGroupFile sends a file (max protocol.MaxFileSize) to a group and
+// returns the file ID. Files travel and sync like group messages, so keep
+// them small on Bluetooth meshes.
+func (n *Node) SendGroupFile(id GroupID, name, mime string, data []byte) (string, error) {
+	return n.SendGroupFileID(id, newMessageID(), name, mime, data)
+}
+
+// SendGroupFileID is SendGroupFile with a caller-chosen file ID.
+func (n *Node) SendGroupFileID(id GroupID, fileID, name, mime string, data []byte) (string, error) {
+	if err := validMessageID(fileID); err != nil {
+		return "", err
+	}
+	f := protocol.File{ID: fileID, Name: name, MIME: mime, Content: data}
+	pt, err := f.Encode()
 	if err != nil {
 		return "", err
 	}
-	return m.ID, n.sendOwn(pkt)
+	return f.ID, n.sendGroupSealed(id, protocol.TypeGroupFile, pt)
+}
+
+// sendGroupSealed encrypts pt under the group's current key and floods it.
+func (n *Node) sendGroupSealed(id GroupID, t protocol.MessageType, pt []byte) error {
+	n.mu.Lock()
+	g := n.groups[id]
+	if g == nil {
+		n.mu.Unlock()
+		return errors.New("bitchat: unknown group")
+	}
+	key, epoch := g.key, g.state.Epoch
+	n.mu.Unlock()
+	gc := protocol.GroupCiphertext{Group: id, Epoch: epoch}
+	rand.Read(gc.Nonce[:])
+	aead, _ := chacha20poly1305.NewX(key)
+	gc.Ciphertext = aead.Seal(nil, gc.Nonce[:], pt, groupADFor(t, id, epoch, n.curAddr()))
+	pkt, err := n.newPacket(t, nil, gc.Encode(), !n.cfg.DisableMessageSigning)
+	if err != nil {
+		return err
+	}
+	return n.sendOwn(pkt)
+}
+
+// groupADFor domain-separates group messages and group files, so one can
+// never be replayed as the other.
+func groupADFor(t protocol.MessageType, id GroupID, epoch uint32, sender PeerID) []byte {
+	if t == protocol.TypeGroupFile {
+		ad := append([]byte("bitchat-pq/v1/group-file"), id[:]...)
+		ad = append(ad, byte(epoch>>24), byte(epoch>>16), byte(epoch>>8), byte(epoch))
+		return append(ad, sender[:]...)
+	}
+	return groupAD(id, epoch, sender)
 }
 
 func groupAD(id GroupID, epoch uint32, sender PeerID) []byte {
@@ -258,6 +302,40 @@ func (n *Node) handleGroupKey(from PeerID, t protocol.NoisePayloadType, data []b
 
 // handleGroupMessage decrypts a group broadcast if we are a member.
 func (n *Node) handleGroupMessage(pkt *protocol.Packet, frame []byte) {
+	gid, from, nick, verified, pt := n.openGroup(pkt, frame)
+	if pt == nil {
+		return
+	}
+	m, err := protocol.DecodePrivateMessage(pt)
+	if err != nil {
+		return
+	}
+	n.events.push(GroupMessage{
+		GroupID: gid, ID: m.ID, From: from, Nickname: nick, Text: m.Content,
+		Timestamp: time.UnixMilli(int64(pkt.Timestamp)), Verified: verified,
+	})
+}
+
+// handleGroupFile decrypts a group file if we are a member.
+func (n *Node) handleGroupFile(pkt *protocol.Packet, frame []byte) {
+	gid, from, nick, verified, pt := n.openGroup(pkt, frame)
+	if pt == nil {
+		return
+	}
+	f, err := protocol.DecodeFile(pt)
+	if err != nil {
+		return
+	}
+	n.events.push(GroupFileReceived{
+		GroupID: gid, From: from, Nickname: nick, File: *f,
+		Timestamp: time.UnixMilli(int64(pkt.Timestamp)), Verified: verified,
+	})
+}
+
+// openGroup checks a group packet's signature, keeps it for gossip sync and
+// decrypts it if we are a member and the sender is on the roster. pt is nil
+// if the packet is not for us.
+func (n *Node) openGroup(pkt *protocol.Packet, frame []byte) (gid GroupID, from PeerID, nick string, verified bool, pt []byte) {
 	gc, err := protocol.DecodeGroupCiphertext(pkt.Payload)
 	if err != nil {
 		return
@@ -281,24 +359,17 @@ func (n *Node) handleGroupMessage(pkt *protocol.Packet, frame []byte) {
 		}
 		members = g.state.Members
 	}
-	from := n.resolveLocked(pkt.Sender)
+	from = n.resolveLocked(pkt.Sender)
 	n.mu.Unlock()
-	if key == nil {
+	if key == nil || !slices.Contains(members, from) {
 		return
 	}
 	aead, _ := chacha20poly1305.NewX(key)
-	pt, err := aead.Open(nil, gc.Nonce[:], gc.Ciphertext, groupAD(gc.Group, gc.Epoch, pkt.Sender))
+	out, err := aead.Open(nil, gc.Nonce[:], gc.Ciphertext, groupADFor(pkt.Type, gc.Group, gc.Epoch, pkt.Sender))
 	if err != nil {
 		return
 	}
-	m, err := protocol.DecodePrivateMessage(pt)
-	if err != nil || !slices.Contains(members, from) {
-		return
-	}
-	n.events.push(GroupMessage{
-		GroupID: gc.Group, ID: m.ID, From: from, Nickname: nick, Text: m.Content,
-		Timestamp: time.UnixMilli(int64(pkt.Timestamp)), Verified: verified,
-	})
+	return gc.Group, from, nick, verified, out
 }
 
 func uniqueMembers(first PeerID, ms []PeerID) []PeerID {

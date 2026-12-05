@@ -120,6 +120,16 @@ type GroupMessage struct {
 	Verified  bool // carried a valid ML-DSA signature
 }
 
+// GroupFileReceived is a file sent to a private group.
+type GroupFileReceived struct {
+	GroupID   GroupID
+	From      PeerID
+	Nickname  string
+	File      protocol.File
+	Timestamp time.Time
+	Verified  bool // carried a valid ML-DSA signature
+}
+
 // ChannelMessage is a public message in a joined channel.
 type ChannelMessage struct {
 	Channel   string // e.g. "general" or "geo:dr5ru"
@@ -162,6 +172,7 @@ func (GroupJoined) isEvent()        {}
 func (GroupUpdated) isEvent()       {}
 func (GroupRemoved) isEvent()       {}
 func (GroupMessage) isEvent()       {}
+func (GroupFileReceived) isEvent()  {}
 func (PeerJoined) isEvent()         {}
 func (PeerUpdated) isEvent()        {}
 func (PeerLeft) isEvent()           {}

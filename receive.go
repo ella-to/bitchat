@@ -138,6 +138,10 @@ func (n *Node) handle(pkt *protocol.Packet, ingress linkKey, outerTTL uint8, fra
 		if pkt.IsBroadcast() {
 			n.handleGroupMessage(pkt, frame)
 		}
+	case protocol.TypeGroupFile:
+		if pkt.IsBroadcast() {
+			n.handleGroupFile(pkt, frame)
+		}
 	case protocol.TypeNoiseHandshake:
 		if n.isForMe(pkt) {
 			n.handleHandshake(pkt)
