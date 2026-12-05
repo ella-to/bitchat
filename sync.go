@@ -12,12 +12,15 @@ import (
 // Gossip sync.
 //
 // Nodes keep recent broadcast packets (public, channel and group messages,
-// plus each peer's latest announce) in a bounded store. Periodically, and
-// whenever a link comes up, a node sends each neighbour a TypeRequestSync
-// packet holding a Golomb-coded set of the frame IDs it has. The neighbour
-// answers on that link only, with TTL 1 (never relayed further), sending the
-// stored frames missing from the filter. Packets therefore spread
-// epidemically to nodes that were out of range when they were flooded.
+// plus each peer's latest announce) in a bounded store, each with the TTL
+// it arrived with (its remaining hop budget). Periodically, and whenever a
+// link comes up, a node sends each neighbour a TypeRequestSync packet
+// holding a Golomb-coded set of the frame IDs it has. The neighbour answers
+// on that link only with TypeSyncData packets (never relayed), each
+// carrying one stored frame missing from the filter with its TTL lowered by
+// the hop it just made. Frames whose hop budget is spent are not served.
+// Packets therefore spread epidemically to nodes that were out of range
+// when they were flooded, but never further than their originator's TTL.
 
 const (
 	syncRespInterval  = 5 * time.Second // per-link rate limit for answering
@@ -39,17 +42,20 @@ type syncStore struct {
 	items    map[[16]byte]*syncItem
 	announce map[PeerID][16]byte // latest announce per sender
 	max      int
+	maxBytes int
+	bytes    int
 	window   time.Duration
 }
 
-func newSyncStore(max int, window time.Duration) *syncStore {
-	return &syncStore{items: map[[16]byte]*syncItem{}, announce: map[PeerID][16]byte{}, max: max, window: window}
+func newSyncStore(max, maxBytes int, window time.Duration) *syncStore {
+	return &syncStore{items: map[[16]byte]*syncItem{}, announce: map[PeerID][16]byte{}, max: max, maxBytes: maxBytes, window: window}
 }
 
 // syncable reports whether a packet type is kept for gossip sync.
 func syncable(t protocol.MessageType) bool {
 	switch t {
-	case protocol.TypeMessage, protocol.TypeAnnounce, protocol.TypeChannelMessage, protocol.TypeGroupMessage:
+	case protocol.TypeMessage, protocol.TypeAnnounce, protocol.TypeChannelMessage, protocol.TypeGroupMessage,
+		protocol.TypeGroupFile:
 		return true
 	}
 	return false
@@ -74,7 +80,11 @@ func (s *syncStore) add(pkt *protocol.Packet, frame []byte) {
 		}
 		s.announce[pkt.Sender] = id
 	}
+	if len(frame) > s.maxBytes {
+		return
+	}
 	s.items[id] = &syncItem{id: id, frame: append([]byte(nil), frame...), typ: pkt.Type, sender: pkt.Sender, ts: pkt.Timestamp}
+	s.bytes += len(frame)
 	s.trimLocked()
 }
 
@@ -85,7 +95,7 @@ func (s *syncStore) trimLocked() {
 			s.removeLocked(id, it)
 		}
 	}
-	if len(s.items) <= s.max {
+	if len(s.items) <= s.max && s.bytes <= s.maxBytes {
 		return
 	}
 	all := make([]*syncItem, 0, len(s.items))
@@ -93,13 +103,17 @@ func (s *syncStore) trimLocked() {
 		all = append(all, it)
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].ts < all[j].ts })
-	for _, it := range all[:len(all)-s.max] {
+	for _, it := range all {
+		if len(s.items) <= s.max && s.bytes <= s.maxBytes {
+			break
+		}
 		s.removeLocked(it.id, it)
 	}
 }
 
 func (s *syncStore) removeLocked(id [16]byte, it *syncItem) {
 	delete(s.items, id)
+	s.bytes -= len(it.frame)
 	if it.typ == protocol.TypeAnnounce && s.announce[it.sender] == id {
 		delete(s.announce, it.sender)
 	}
@@ -116,13 +130,19 @@ func (s *syncStore) filter() *protocol.GCS {
 	return protocol.BuildGCS(ids, protocol.DefaultGCSP)
 }
 
-// missing returns stored frames not in g, within limits.
-func (s *syncStore) missing(g *protocol.GCS) [][]byte {
+// missing returns stored frames not in g, within limits, as they should
+// be served one hop further: with TTL-1 (transparent nodes: TTL unchanged),
+// skipping frames that cannot travel another hop.
+func (s *syncStore) missing(g *protocol.GCS, transparent bool) [][]byte {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.trimLocked()
 	var items []*syncItem
 	for id, it := range s.items {
+		ttl := protocol.FrameTTL(it.frame)
+		if transparent && ttl < 1 || !transparent && ttl <= 1 {
+			continue
+		}
 		if !g.Contains(id) {
 			items = append(items, it)
 		}
@@ -139,19 +159,28 @@ func (s *syncStore) missing(g *protocol.GCS) [][]byte {
 	var out [][]byte
 	size := 0
 	for _, it := range items {
-		if len(out) >= syncMaxRespItems || size+len(it.frame) > syncMaxRespBytes {
+		if len(out) >= syncMaxRespItems {
 			break
 		}
-		out = append(out, it.frame)
-		size += len(it.frame)
+		// An item bigger than the answer budget goes alone, first; others
+		// that do not fit wait for the next round.
+		if len(out) > 0 && size+len(it.frame) > syncMaxRespBytes {
+			continue
+		}
+		f := it.frame
+		if !transparent {
+			f = protocol.WithTTL(f, protocol.FrameTTL(f)-1)
+		}
+		out = append(out, f)
+		size += len(f)
 	}
 	return out
 }
 
-func (s *syncStore) len() int {
+func (s *syncStore) size() (items, bytes int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.items)
+	return len(s.items), s.bytes
 }
 
 // requestSync sends our filter on one link (or all links).
@@ -202,8 +231,8 @@ func (n *Node) handleRequestSync(pkt *protocol.Packet, ingress linkKey) {
 		return
 	}
 	var outs []outFrame
-	for _, frame := range n.syncs.missing(g) {
-		for _, f := range n.localFrames(frame) {
+	for _, frame := range n.syncs.missing(g, n.cfg.Transparent) {
+		for _, f := range n.syncDataFrames(frame) {
 			outs = append(outs, outFrame{ingress, f})
 		}
 	}
@@ -213,28 +242,58 @@ func (n *Node) handleRequestSync(pkt *protocol.Packet, ingress linkKey) {
 	n.transmit(outs)
 }
 
-// localFrames returns a stored frame as one-hop (TTL 1) frames, fragmented
-// if necessary. The frame ID is TTL-invariant, so receivers deduplicate.
-func (n *Node) localFrames(frame []byte) [][]byte {
-	if len(frame) <= n.cfg.MaxFrameSize {
-		return [][]byte{protocol.WithTTL(frame, 1)}
+// syncDataFrames wraps a stored frame in a one-hop TypeSyncData packet,
+// fragmented if necessary. The inner frame keeps its ID (it is
+// TTL-invariant), so receivers deduplicate it.
+func (n *Node) syncDataFrames(frame []byte) [][]byte {
+	pkt := &protocol.Packet{
+		Type:      protocol.TypeSyncData,
+		TTL:       1,
+		Timestamp: nowMillis(),
+		Sender:    n.curAddr(),
+		Payload:   frame,
 	}
-	pkt, err := protocol.Decode(frame)
+	b, err := pkt.Marshal()
 	if err != nil {
 		return nil
 	}
-	pkt.TTL = 1
-	frags, err := protocol.Split(pkt, frame, n.cfg.FragmentChunk)
+	if len(b) <= n.cfg.MaxFrameSize {
+		return [][]byte{b}
+	}
+	frags, err := protocol.Split(pkt, b, n.cfg.FragmentChunk)
 	if err != nil {
 		return nil
 	}
 	out := make([][]byte, 0, len(frags))
 	for _, f := range frags {
-		if b, err := f.Marshal(); err == nil {
-			out = append(out, b)
+		if fb, err := f.Marshal(); err == nil {
+			out = append(out, fb)
 		}
 	}
 	return out
+}
+
+// handleSyncData processes a frame a neighbour served from its sync store
+// as if it had just arrived over the air with the TTL it carries, except
+// that it is not relayed live (it is passed on through sync only).
+func (n *Node) handleSyncData(pkt *protocol.Packet, ingress linkKey) {
+	frame := pkt.Payload
+	inner, err := protocol.Decode(frame)
+	if err != nil {
+		return
+	}
+	switch inner.Type {
+	case protocol.TypeSyncData, protocol.TypeRequestSync, protocol.TypeFragment:
+		return
+	}
+	if !syncable(inner.Type) || inner.Recipient != nil {
+		return
+	}
+	now := time.Now()
+	if !n.seen.add(protocol.FrameID(frame), now) || n.isOwnAddr(inner.Sender) || !n.timestampOK(inner.Timestamp, now) {
+		return
+	}
+	n.handle(inner, ingress, inner.TTL, frame)
 }
 
 func (n *Node) syncLoopTick(now time.Time) {

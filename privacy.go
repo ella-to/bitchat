@@ -173,7 +173,14 @@ func (n *Node) buildAnnounceV2() (*protocol.Packet, error) {
 	if err != nil {
 		return nil, err
 	}
-	return n.newPacket(protocol.TypeAnnounceV2, nil, payload, false)
+	pkt, err := n.newPacket(protocol.TypeAnnounceV2, nil, payload, false)
+	if err != nil {
+		return nil, err
+	}
+	// AnnounceV2 has no TTL field, so receivers detect direct neighbours by
+	// MaxTTL: always send it with that.
+	pkt.TTL = protocol.MaxTTL
+	return pkt, nil
 }
 
 // handleAnnounceV2 recognises a contact behind a rotating address, or
@@ -235,7 +242,7 @@ func (n *Node) handleAnnounceV2(pkt *protocol.Packet, ingress linkKey, outerTTL 
 	if outerTTL == protocol.MaxTTL {
 		k := ingress
 		p.direct = &k
-		if !wasOnline && time.Since(n.lastIntro[ingress]) > introInterval {
+		if !wasOnline && !n.isHubLinkLocked(ingress) && time.Since(n.lastIntro[ingress]) > introInterval {
 			n.lastIntro[ingress] = time.Now()
 			introduce = true
 		}

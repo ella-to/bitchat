@@ -379,7 +379,7 @@ func (c *Client) run() {
 		h := c.h
 		c.mu.Unlock()
 		go l.writer()
-		h.LinkUp(c, l.id, transport.LinkInfo{})
+		h.LinkUp(c, l.id, transport.LinkInfo{Hub: true})
 		go func() {
 			select {
 			case <-c.ctx.Done():

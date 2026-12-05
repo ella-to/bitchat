@@ -9,6 +9,7 @@ type Stats struct {
 	Groups           int
 	Contacts         int
 	SyncItems        int
+	SyncBytes        int
 	CourierEnvelopes int
 	CourierBytes     int
 }
@@ -28,7 +29,7 @@ func (n *Node) Stats() Stats {
 		}
 	}
 	n.mu.Unlock()
-	s.SyncItems = n.syncs.len()
+	s.SyncItems, s.SyncBytes = n.syncs.size()
 	if n.couriers != nil {
 		s.CourierEnvelopes, s.CourierBytes = n.couriers.stats()
 	}

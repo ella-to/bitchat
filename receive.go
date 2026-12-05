@@ -56,13 +56,25 @@ func (n *Node) timestampOK(ts uint64, now time.Time) bool {
 	return d <= n.cfg.SyncWindow
 }
 
-// relay forwards a frame byte-for-byte with TTL-1 after a random delay.
+// relay forwards a frame byte-for-byte with TTL-1 after a random delay
+// (TTL unchanged on a transparent node).
 func (n *Node) relay(pkt *protocol.Packet, frame []byte, ingress linkKey) {
-	ttl := protocol.FrameTTL(frame)
-	if ttl <= 1 || n.isForMe(pkt) {
-		return
+	if pkt.Type == protocol.TypeRequestSync || pkt.Type == protocol.TypeSyncData || n.isForMe(pkt) {
+		return // gossip sync is strictly one hop
 	}
-	out := protocol.WithTTL(frame, ttl-1)
+	ttl := protocol.FrameTTL(frame)
+	var out []byte
+	switch {
+	case n.cfg.Transparent:
+		if ttl == 0 {
+			return
+		}
+		out = frame
+	case ttl <= 1:
+		return
+	default:
+		out = protocol.WithTTL(frame, ttl-1)
+	}
 	n.mu.Lock()
 	var outs []outFrame
 	if len(pkt.Route) > 0 && pkt.Recipient != nil {
@@ -108,6 +120,8 @@ func (n *Node) handle(pkt *protocol.Packet, ingress linkKey, outerTTL uint8, fra
 		n.handleLeave(pkt)
 	case protocol.TypeRequestSync:
 		n.handleRequestSync(pkt, ingress)
+	case protocol.TypeSyncData:
+		n.handleSyncData(pkt, ingress)
 	case protocol.TypeCourierEnvelope:
 		n.handleCourier(pkt, frame)
 	case protocol.TypeAnnounceV2:
@@ -158,6 +172,11 @@ func (n *Node) handleFragment(pkt *protocol.Packet, ingress linkKey, outerTTL ui
 	if !n.seen.add(protocol.FrameID(frame), time.Now()) {
 		return
 	}
+	// The reassembled frame still has the originator's TTL; give it the
+	// hop budget it really has left (the fragments'), which is what gossip
+	// sync serves it with. The frame ID does not cover the TTL.
+	frame = protocol.WithTTL(frame, outerTTL)
+	inner.TTL = outerTTL
 	n.handle(inner, ingress, outerTTL, frame)
 }
 
@@ -208,12 +227,14 @@ func (n *Node) handleAnnounce(pkt *protocol.Packet, ingress linkKey, outerTTL ui
 	p.lastSeen = time.Now()
 	p.online = true
 	introduce := false
-	if outerTTL == protocol.MaxTTL {
+	if outerTTL == a.OriginTTL() {
 		k := ingress
 		p.direct = &k
 		// A newly seen direct neighbour may have joined a shared link
-		// after our last announce: answer with ours (rate limited).
-		if !wasOnline && time.Since(n.lastIntro[ingress]) > introInterval {
+		// after our last announce: answer with ours (rate limited). Not
+		// on hub links: every client would answer every newcomer, and the
+		// hub's gossip sync already hands newcomers our announce.
+		if !wasOnline && !n.isHubLinkLocked(ingress) && time.Since(n.lastIntro[ingress]) > introInterval {
 			n.lastIntro[ingress] = time.Now()
 			introduce = true
 		}
@@ -332,4 +353,10 @@ func (n *Node) handleLeave(pkt *protocol.Packet) {
 	if was {
 		n.events.push(PeerLeft{PeerID: p.id, Nickname: nick})
 	}
+}
+
+// isHubLinkLocked reports whether k is a link to a relay hub.
+func (n *Node) isHubLinkLocked(k linkKey) bool {
+	l, ok := n.links[k]
+	return ok && l.info.Hub
 }

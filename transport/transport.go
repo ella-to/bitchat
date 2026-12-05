@@ -26,6 +26,11 @@ type LinkInfo struct {
 	// subscribed central, or a LAN multicast group). The mesh relays
 	// packets back onto a shared link even if they arrived on it.
 	Shared bool
+	// Hub marks a link to a relay hub that forwards to many peers (e.g. an
+	// internet relay). The mesh does not answer each newly seen peer behind
+	// a hub with its own announce (gossip sync covers newcomers), which
+	// would otherwise storm every client of the hub.
+	Hub bool
 }
 
 // Handler receives link events from a transport. Calls may come from any

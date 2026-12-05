@@ -98,7 +98,7 @@ func (n *Node) courierDepositLocked(to PeerID, t protocol.NoisePayloadType, data
 	// Envelopes are addressed by stable identity: the recipient must be
 	// able to verify the sender without knowing any ephemeral address.
 	pkt := &protocol.Packet{
-		Type: protocol.TypeCourierEnvelope, TTL: protocol.MaxTTL, Timestamp: nowMillis(),
+		Type: protocol.TypeCourierEnvelope, TTL: n.TTL(), Timestamp: nowMillis(),
 		Sender: n.me, Recipient: &to, Payload: payload,
 	}
 	if err := n.id.SignPacket(pkt); err != nil {

@@ -20,6 +20,7 @@ const (
 	tlvAnnSigningKey = 0x03 // ML-DSA-65 public key (1952 bytes)
 	tlvAnnNeighbors  = 0x04 // N * 8-byte peer IDs
 	tlvAnnCaps       = 0x05 // big-endian capability bitfield
+	tlvAnnTTL        = 0x06 // u8: the TTL the originator sends with
 )
 
 // Announcement is the payload of TypeAnnounce. Announces are always signed
@@ -30,6 +31,18 @@ type Announcement struct {
 	SigningKey   []byte
 	Neighbors    []PeerID
 	Capabilities uint64
+	// TTL is the TTL the sender originates packets with (0 = not sent,
+	// meaning MaxTTL). An announce that arrives with this TTL came from a
+	// direct neighbour.
+	TTL uint8
+}
+
+// OriginTTL returns the TTL the announcing node originates packets with.
+func (a *Announcement) OriginTTL() uint8 {
+	if a.TTL == 0 {
+		return MaxTTL
+	}
+	return a.TTL
 }
 
 // Encode encodes the announcement.
@@ -61,6 +74,11 @@ func (a *Announcement) Encode() ([]byte, error) {
 	}
 	if a.Capabilities != 0 {
 		if err := w.add(tlvAnnCaps, binary.BigEndian.AppendUint64(nil, a.Capabilities)); err != nil {
+			return nil, err
+		}
+	}
+	if a.TTL != 0 && a.TTL != MaxTTL {
+		if err := w.add(tlvAnnTTL, []byte{a.TTL}); err != nil {
 			return nil, err
 		}
 	}
@@ -100,6 +118,11 @@ func DecodeAnnouncement(b []byte) (*Announcement, error) {
 				c = c<<8 | uint64(x)
 			}
 			a.Capabilities = c
+		case tlvAnnTTL:
+			if len(v) != 1 {
+				return ErrMalformed
+			}
+			a.TTL = v[0]
 		}
 		return nil
 	})

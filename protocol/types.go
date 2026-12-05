@@ -30,8 +30,10 @@ const (
 	// SignatureSize is the size of an ML-DSA-65 signature.
 	SignatureSize = 3309
 
-	// MaxTTL is the TTL every originated packet starts with. A packet
-	// received with TTL == MaxTTL was sent by a direct neighbour.
+	// MaxTTL is the default TTL originated packets start with (the hop
+	// limit). Nodes may choose another (Config.TTL); announces carry the
+	// originator's TTL so receivers can still tell direct neighbours apart.
+	// Announces without that field are assumed to start at MaxTTL.
 	MaxTTL uint8 = 7
 
 	// MaxFrameSize caps the size of a single decoded frame (before
@@ -82,9 +84,11 @@ const (
 	TypeCourierEnvelope MessageType = 0x04 // store-and-forward sealed message
 	TypeRequestSync     MessageType = 0x21 // gossip sync filter (one hop)
 	TypeGroupMessage    MessageType = 0x25 // group-key encrypted broadcast
+	TypeGroupFile       MessageType = 0x26 // group-key encrypted file
 	TypeVoiceFrame      MessageType = 0x29 // push-to-talk burst packet
 	TypeAnnounceV2      MessageType = 0x2C // identity-free presence (privacy mode)
 	TypeChannelMessage  MessageType = 0x2D // public message in a named/geohash channel
+	TypeSyncData        MessageType = 0x2E // gossip sync answer: one stored frame (one hop)
 )
 
 func (t MessageType) String() string {
@@ -109,12 +113,16 @@ func (t MessageType) String() string {
 		return "requestSync"
 	case TypeGroupMessage:
 		return "groupMessage"
+	case TypeGroupFile:
+		return "groupFile"
 	case TypeVoiceFrame:
 		return "voiceFrame"
 	case TypeAnnounceV2:
 		return "announceV2"
 	case TypeChannelMessage:
 		return "channelMessage"
+	case TypeSyncData:
+		return "syncData"
 	default:
 		return fmt.Sprintf("type(0x%02x)", uint8(t))
 	}
@@ -126,7 +134,7 @@ func (t MessageType) String() string {
 func (t MessageType) compressible() bool {
 	switch t {
 	case TypeNoiseHandshake, TypeNoiseEncrypted, TypeFragment, TypeCourierEnvelope,
-		TypeGroupMessage, TypeVoiceFrame, TypeRequestSync:
+		TypeGroupMessage, TypeGroupFile, TypeVoiceFrame, TypeRequestSync, TypeSyncData:
 		return false
 	}
 	return true

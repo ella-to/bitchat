@@ -106,6 +106,9 @@ type Config struct {
 	SyncInterval time.Duration
 	// MaxSyncItems bounds the gossip sync store (default 1000).
 	MaxSyncItems int
+	// MaxSyncBytes bounds the gossip sync store's total size (default
+	// 16 MiB); the oldest items go first.
+	MaxSyncBytes int
 	// RekeyInterval / RekeyMessages control how often session keys are
 	// ratcheted (defaults: noise.DefaultRekeyInterval / DefaultRekeyMessages).
 	RekeyInterval time.Duration
@@ -128,6 +131,16 @@ type Config struct {
 	Privacy bool
 	// PrivacyEpoch is how often the address rotates (default 15 minutes).
 	PrivacyEpoch time.Duration
+	// TTL is the hop limit of packets this node originates (default
+	// protocol.MaxTTL = 7; 1 reaches direct neighbours only). Change it at
+	// runtime with SetTTL.
+	TTL uint8
+	// Transparent makes this node relay without spending hops: frames are
+	// forwarded with their TTL unchanged, so peers on either side see each
+	// other as direct neighbours. Meant for internet relays, which then
+	// behave like one big radio neighbourhood; duplicate suppression still
+	// stops loops. Do not enable it on ordinary mesh nodes.
+	Transparent bool
 	// VoiceTTL limits how far public voice travels (default 3 hops).
 	VoiceTTL uint8
 	// Capabilities are extra announce capability bits (protocol.Cap*).
@@ -167,6 +180,9 @@ func (c *Config) setDefaults() {
 	if c.MaxSyncItems <= 0 {
 		c.MaxSyncItems = 1000
 	}
+	if c.MaxSyncBytes <= 0 {
+		c.MaxSyncBytes = 16 << 20
+	}
 	if c.CourierTTL <= 0 || c.CourierTTL > maxCourierTTL {
 		c.CourierTTL = maxCourierTTL
 	}
@@ -179,6 +195,9 @@ func (c *Config) setDefaults() {
 	if c.Privacy {
 		c.DisableMessageSigning = true
 		c.DisableCourier = true
+	}
+	if c.TTL == 0 {
+		c.TTL = protocol.MaxTTL
 	}
 	if c.VoiceTTL == 0 || c.VoiceTTL > protocol.MaxTTL {
 		c.VoiceTTL = 3
@@ -239,6 +258,7 @@ type Node struct {
 	// aliases maps wire addresses to identities (see address.go).
 	aliases map[PeerID]PeerID
 	addr    atomic.Pointer[addrState]
+	ttl     atomic.Uint32 // hop limit of originated packets (Config.TTL)
 
 	transports []transport.Transport
 	seen       *dedup
@@ -301,14 +321,15 @@ func New(cfg Config) (*Node, error) {
 		routedAcks:      map[string]*routedSend{},
 		routeSuppressed: map[PeerID]time.Time{},
 		transports:      append([]transport.Transport(nil), cfg.Transports...),
-		seen:            newDedup(16384, cfg.SyncWindow+cfg.MaxClockSkew),
-		syncs:           newSyncStore(cfg.MaxSyncItems, cfg.SyncWindow),
+		seen:            newDedup(max(16384, 4*cfg.MaxSyncItems), cfg.SyncWindow+cfg.MaxClockSkew),
+		syncs:           newSyncStore(cfg.MaxSyncItems, cfg.MaxSyncBytes, cfg.SyncWindow),
 		lastSyncResp:    map[linkKey]time.Time{},
 		delivered:       newDedup(4096, 24*time.Hour),
 		reasm:           protocol.NewReassembler(),
 		events:          newEventQueue(10000),
 		stop:            make(chan struct{}),
 	}
+	n.ttl.Store(uint32(cfg.TTL))
 	if cfg.Courier {
 		n.couriers = newCourierStore()
 	}
@@ -346,6 +367,27 @@ func (n *Node) SetNickname(nick string) error {
 	n.mu.Lock()
 	n.nickname = nick
 	n.mu.Unlock()
+	return n.announce(nil)
+}
+
+// TTL returns the hop limit of packets this node originates.
+func (n *Node) TTL() uint8 { return uint8(n.ttl.Load()) }
+
+// SetTTL changes the hop limit of packets this node originates (1-255) and
+// re-announces, so neighbours learn the new value.
+func (n *Node) SetTTL(ttl uint8) error {
+	if ttl == 0 {
+		return errors.New("bitchat: TTL must be at least 1")
+	}
+	if n.ttl.Swap(uint32(ttl)) == uint32(ttl) {
+		return nil
+	}
+	n.mu.Lock()
+	started, closed := n.started, n.closed
+	n.mu.Unlock()
+	if !started || closed {
+		return nil
+	}
 	return n.announce(nil)
 }
 
@@ -548,7 +590,7 @@ func nowMillis() uint64 { return uint64(time.Now().UnixMilli()) }
 func (n *Node) newPacket(t protocol.MessageType, to *PeerID, payload []byte, sign bool) (*protocol.Packet, error) {
 	pkt := &protocol.Packet{
 		Type:      t,
-		TTL:       protocol.MaxTTL,
+		TTL:       n.TTL(),
 		Timestamp: nowMillis(),
 		Sender:    n.curAddr(),
 		Recipient: to,
@@ -664,6 +706,7 @@ func (n *Node) buildAnnounce() (*protocol.Packet, error) {
 		Nickname:     n.nickname,
 		KEMKey:       n.id.Public().KEMKey(),
 		SigningKey:   n.id.Public().SigningKey(),
+		TTL:          n.TTL(),
 	}
 	for _, id := range n.neighborsLocked() {
 		a.Neighbors = append(a.Neighbors, n.addressOfLocked(id))

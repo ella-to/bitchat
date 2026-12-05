@@ -11,6 +11,7 @@ import (
 	"ella.to/bitchat"
 	"ella.to/bitchat/identity"
 	"ella.to/bitchat/transport"
+	"ella.to/bitchat/transport/memory"
 	"ella.to/bitchat/transport/ws"
 )
 
@@ -141,4 +142,72 @@ func TestClientReconnects(t *testing.T) {
 	_, h2 := serve(ln2)
 	defer h2.Close()
 	waitConnected(true)
+}
+
+func nodeCfg(t *testing.T, cfg bitchat.Config) *bitchat.Node {
+	t.Helper()
+	id, _ := identity.Generate()
+	cfg.Identity = id
+	n, err := bitchat.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { n.Close() })
+	return n
+}
+
+// TestTransparentRelaySpendsNoHops: through a transparent relay, clients
+// with a hop limit of 1 still reach each other, see each other as direct
+// neighbours, and one more hop reaches a node behind a client.
+func TestTransparentRelaySpendsNoHops(t *testing.T) {
+	srv := ws.NewServer(ws.ServerConfig{})
+	nodeCfg(t, bitchat.Config{Nickname: "relay", Transports: []transport.Transport{srv}, Courier: true, Transparent: true})
+	hs := httptest.NewServer(srv)
+	defer hs.Close()
+	url := "ws" + strings.TrimPrefix(hs.URL, "http")
+
+	mem := memory.NewNetwork()
+	alice := nodeCfg(t, bitchat.Config{Nickname: "alice", TTL: 1, Transports: []transport.Transport{ws.NewClient(url, ws.ClientConfig{})}})
+	bob := nodeCfg(t, bitchat.Config{Nickname: "bob", TTL: 1, Transports: []transport.Transport{ws.NewClient(url, ws.ClientConfig{}), mem.Endpoint("bob")}})
+	carol := nodeCfg(t, bitchat.Config{Nickname: "carol", Transports: []transport.Transport{mem.Endpoint("carol")}})
+	mem.Connect("bob", "carol")
+
+	waitEvent(t, alice, func(e bitchat.PeerJoined) bool { return e.Peer.ID == bob.ID() })
+	if p, _ := alice.Peer(bob.ID()); !p.Direct {
+		t.Fatalf("alice should see bob as direct through a transparent relay: %+v", p)
+	}
+	if err := alice.SendPublic("one hop via relay"); err != nil {
+		t.Fatal(err)
+	}
+	waitEvent(t, bob, func(m bitchat.PublicMessage) bool { return m.Text == "one hop via relay" && m.Verified })
+
+	id, err := alice.SendPrivate(bob.ID(), "private one hop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitEvent(t, bob, func(m bitchat.PrivateMessage) bool { return m.ID == id })
+	waitEvent(t, alice, func(e bitchat.Delivered) bool { return e.MessageID == id })
+
+	// Carol is one hop behind bob: alice needs a hop limit of 2.
+	if err := alice.SetTTL(2); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		if p, ok := alice.Peer(carol.ID()); ok && p.Online {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("alice never saw carol")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	id, err = alice.SendPrivate(carol.ID(), "two hops")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitEvent(t, carol, func(m bitchat.PrivateMessage) bool { return m.ID == id && m.From == alice.ID() })
 }

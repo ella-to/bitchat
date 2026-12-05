@@ -1,6 +1,7 @@
 package bitchat
 
 import (
+	"slices"
 	"time"
 
 	"ella.to/bitchat/protocol"
@@ -190,6 +191,9 @@ func (n *Node) routedNextHopLocked(pkt *protocol.Packet, ingress linkKey) (outFr
 		}
 	}
 	if idx < 0 {
+		if n.cfg.Transparent {
+			return n.transparentNextHopLocked(pkt, ingress)
+		}
 		return outFrame{}, false
 	}
 	next := *pkt.Recipient
@@ -205,4 +209,24 @@ func (n *Node) routedNextHopLocked(pkt *protocol.Packet, ingress linkKey) (outFr
 		return outFrame{}, false
 	}
 	return outFrame{key: l.key}, true
+}
+
+// transparentNextHopLocked forwards a source-routed packet through a
+// transparent node, which senders do not list in routes (it is invisible to
+// them): the packet goes to the furthest hop along the route (or the
+// recipient) that is our direct neighbour.
+func (n *Node) transparentNextHopLocked(pkt *protocol.Packet, ingress linkKey) (outFrame, bool) {
+	hops := append(slices.Clone(pkt.Route), *pkt.Recipient)
+	for i := len(hops) - 1; i >= 0; i-- {
+		p := n.peers[n.resolveLocked(hops[i])]
+		if p == nil || p.direct == nil {
+			continue
+		}
+		l, ok := n.links[*p.direct]
+		if !ok || (l.key == ingress && !l.info.Shared) {
+			continue
+		}
+		return outFrame{key: l.key}, true
+	}
+	return outFrame{}, false
 }
