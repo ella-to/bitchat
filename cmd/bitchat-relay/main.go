@@ -55,6 +55,9 @@ func main() {
 		tlsCert    = flag.String("tls-cert", "", "TLS certificate (enables wss)")
 		tlsKey     = flag.String("tls-key", "", "TLS private key")
 		courier    = flag.Bool("courier", true, "store and forward envelopes for offline peers")
+		transp     = flag.Bool("transparent", true, "relay without spending hops (clients see each other as direct neighbours)")
+		syncWindow = flag.Duration("sync-window", 30*time.Minute, "how long broadcast and group traffic is kept for late joiners")
+		syncItems  = flag.Int("sync-items", 5000, "maximum gossip sync items kept")
 		maxConns   = flag.Int("max-conns", 1000, "maximum WebSocket clients")
 		maxPerIP   = flag.Int("max-per-ip", 8, "maximum clients per IP address")
 		rateFrames = flag.Float64("rate-frames", 300, "frames/s per client (negative = unlimited)")
@@ -107,6 +110,10 @@ func main() {
 		Nickname:         *nick,
 		Transports:       ts,
 		Courier:          *courier,
+		Transparent:      *transp,
+		SyncWindow:       *syncWindow,
+		MaxSyncItems:     *syncItems,
+		MaxSyncBytes:     64 << 20,
 		Capabilities:     protocol.CapRelay,
 		AnnounceInterval: *announce,
 		Logger:           log.With("component", "mesh"),
@@ -143,6 +150,7 @@ func main() {
 			"peersOnline":      st.OnlinePeers,
 			"peersKnown":       st.Peers,
 			"syncItems":        st.SyncItems,
+			"syncBytes":        st.SyncBytes,
 			"courierEnvelopes": st.CourierEnvelopes,
 			"courierBytes":     st.CourierBytes,
 		})
@@ -158,7 +166,7 @@ func main() {
 
 	go func() {
 		log.Info("relay listening", "addr", *listen, "peerID", node.ID().String(), "fingerprint", node.Fingerprint(),
-			"courier", *courier, "federation", len(peers))
+			"courier", *courier, "transparent", *transp, "federation", len(peers))
 		var err error
 		if *tlsCert != "" {
 			err = httpSrv.ListenAndServeTLS(*tlsCert, *tlsKey)
