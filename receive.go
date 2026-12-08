@@ -24,20 +24,24 @@ func (n *Node) receive(ingress linkKey, frame []byte) {
 	}
 	pkt, err := protocol.Decode(frame)
 	if err != nil {
-		n.log.Debug("drop undecodable frame", "err", err, "len", len(frame))
+		n.reject(0, PeerID{}, "unreadable")
 		return
 	}
 	now := time.Now()
 	if !n.seen.add(protocol.FrameID(frame), now) {
+		if !n.isOwnAddr(pkt.Sender) {
+			n.packetActivity(ActivityDuplicate, pkt, pkt.TTL)
+		}
 		return
 	}
 	if n.isOwnAddr(pkt.Sender) {
 		return // our own packet echoed back
 	}
 	if !n.timestampOK(pkt.Timestamp, now) {
-		n.log.Debug("drop packet with bad timestamp", "type", pkt.Type, "from", pkt.Sender)
+		n.reject(pkt.Type, pkt.Sender, "too old, or dated in the future")
 		return
 	}
+	n.packetActivity(ActivityReceived, pkt, pkt.TTL)
 
 	n.handle(pkt, ingress, pkt.TTL, frame)
 	n.relay(pkt, frame, ingress)
@@ -67,10 +71,12 @@ func (n *Node) relay(pkt *protocol.Packet, frame []byte, ingress linkKey) {
 	switch {
 	case n.cfg.Transparent:
 		if ttl == 0 {
+			n.packetActivity(ActivityHopLimit, pkt, 0)
 			return
 		}
 		out = frame
 	case ttl <= 1:
+		n.packetActivity(ActivityHopLimit, pkt, ttl)
 		return
 	default:
 		out = protocol.WithTTL(frame, ttl-1)
@@ -89,6 +95,7 @@ func (n *Node) relay(pkt *protocol.Packet, frame []byte, ingress linkKey) {
 	if len(outs) == 0 {
 		return
 	}
+	n.packetActivity(ActivityRelayed, pkt, protocol.FrameTTL(out))
 	min := 2 * time.Millisecond
 	delay := min + mrand.N(n.cfg.RelayJitter)
 	time.AfterFunc(delay, func() {
@@ -173,7 +180,7 @@ func (n *Node) handleFragment(pkt *protocol.Packet, ingress linkKey, outerTTL ui
 	}
 	inner, err := protocol.Decode(frame)
 	if err != nil || inner.Sender != pkt.Sender || inner.Type != f.OriginalType {
-		n.log.Debug("drop bad reassembled packet", "err", err)
+		n.reject(protocol.TypeFragment, pkt.Sender, "pieces do not fit together")
 		return
 	}
 	if !n.seen.add(protocol.FrameID(frame), time.Now()) {
@@ -194,17 +201,17 @@ func (n *Node) handleAnnounce(pkt *protocol.Packet, ingress linkKey, outerTTL ui
 	}
 	pub, err := identity.NewPublicIdentity(a.KEMKey, a.SigningKey)
 	if err != nil || pub.PeerID() != pkt.Sender {
-		n.log.Debug("drop announce with mismatched identity", "from", pkt.Sender)
+		n.reject(pkt.Type, pkt.Sender, "keys do not match the sender")
 		return
 	}
 	if err := pub.VerifyPacket(pkt); err != nil {
-		n.log.Debug("drop announce with bad signature", "from", pkt.Sender)
+		n.reject(pkt.Type, pkt.Sender, "bad signature")
 		return
 	}
 	n.mu.Lock()
 	if n.keyConflictLocked(pkt.Sender, pub) {
 		n.mu.Unlock()
-		n.log.Debug("drop announce: keys differ from the pinned peer's", "from", pkt.Sender)
+		n.reject(pkt.Type, pkt.Sender, "keys changed")
 		return
 	}
 	n.mu.Unlock()
@@ -317,7 +324,7 @@ func (n *Node) handlePublicMessage(pkt *protocol.Packet, frame []byte) {
 	}
 	nick, verified, ok := n.verifiedSender(pkt)
 	if !ok {
-		n.log.Debug("drop public message with bad signature", "from", pkt.Sender)
+		n.reject(pkt.Type, pkt.Sender, "bad signature")
 		return
 	}
 	n.syncs.add(pkt, frame)

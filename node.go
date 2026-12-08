@@ -150,6 +150,11 @@ type Config struct {
 	Capabilities uint64
 	// Logger receives debug logs (default: discard).
 	Logger *slog.Logger
+	// Activity, if set, is told what the node does with each packet
+	// (received, duplicate, relayed, hop limit reached, rejected, held,
+	// carried, handed over). It is called on the node's goroutines, so it
+	// must return quickly and must not call back into the node.
+	Activity func(Activity)
 }
 
 func (c *Config) setDefaults() {

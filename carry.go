@@ -107,3 +107,23 @@ func (s *courierStore) setDeliveries(id [16]byte, rcpt PeerID, d int) {
 		}
 	}
 }
+
+// ClearCarried drops everything this node holds for others: courier
+// envelopes and gossip sync items (for example, to free a phone's
+// storage). Packets seen before are still recognised as duplicates.
+func (n *Node) ClearCarried() {
+	if c := n.couriers; c != nil {
+		c.mu.Lock()
+		c.byRcpt = map[PeerID][]*courierItem{}
+		c.bySender = map[PeerID]int{}
+		c.ids = map[[16]byte]bool{}
+		c.total, c.bytes = 0, 0
+		c.mu.Unlock()
+	}
+	s := n.syncs
+	s.mu.Lock()
+	s.items = map[[16]byte]*syncItem{}
+	s.announce = map[PeerID][16]byte{}
+	s.bytes = 0
+	s.mu.Unlock()
+}

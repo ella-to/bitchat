@@ -155,7 +155,7 @@ func (n *Node) handleDeposit(pkt *protocol.Packet, frame []byte, delivered bool)
 	}
 	senderPub, err := identity.NewPublicIdentity(env.SenderKEM, env.SenderDSA)
 	if err != nil || senderPub.PeerID() != pkt.Sender || senderPub.VerifyPacket(pkt) != nil {
-		n.log.Debug("drop invalid courier envelope", "from", pkt.Sender)
+		n.reject(pkt.Type, pkt.Sender, "bad signature")
 		return
 	}
 	sender, recipient := pkt.Sender, *pkt.Recipient
@@ -173,6 +173,7 @@ func (n *Node) handleDeposit(pkt *protocol.Packet, frame []byte, delivered bool)
 		// senders fall back to couriers exactly when a peer stopped
 		// answering): keep it for a single safety redelivery.
 		n.couriers.add(recipient, sender, env.ID, frame, expiry, online)
+		n.activity(Activity{Kind: ActivityCarried, Type: pkt.Type, From: sender})
 		return
 	}
 
@@ -195,7 +196,7 @@ func (n *Node) handleDeposit(pkt *protocol.Packet, frame []byte, delivered bool)
 	n.mu.Lock()
 	if n.keyConflictLocked(sender, senderPub) {
 		n.mu.Unlock()
-		n.log.Debug("drop courier envelope: keys differ from the pinned peer's", "from", sender)
+		n.reject(pkt.Type, sender, "keys changed")
 		return
 	}
 	p := n.peers[sender]
@@ -238,6 +239,7 @@ func (n *Node) courierFlush(id PeerID) {
 	}
 	n.mu.Unlock()
 	n.log.Debug("courier delivering", "to", id, "envelopes", len(frames))
+	n.activity(Activity{Kind: ActivityHandedOver, Type: protocol.TypeCourierEnvelope, From: id, Count: len(frames)})
 	n.transmit(outs)
 }
 

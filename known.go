@@ -115,17 +115,21 @@ func (n *Node) park(pkt *protocol.Packet, ingress linkKey, ttl uint8, frame []by
 	}
 	now := time.Now()
 	n.mu.Lock()
-	defer n.mu.Unlock()
 	id := n.resolveLocked(pkt.Sender)
 	if p := n.peers[id]; p != nil && p.pub != nil {
+		n.mu.Unlock()
 		return false
 	}
 	n.expireParkedLocked(now)
 	if n.parkedCount >= maxParkedTotal || len(n.parked[id]) >= maxParkedPerSender {
-		return true // dropped: unverifiable and over the limit
+		n.mu.Unlock()
+		n.reject(pkt.Type, pkt.Sender, "too many messages from an unknown sender")
+		return true
 	}
 	n.parked[id] = append(n.parked[id], parkedPacket{pkt: pkt, frame: frame, ingress: ingress, ttl: ttl, at: now})
 	n.parkedCount++
+	n.mu.Unlock()
+	n.activity(Activity{Kind: ActivityHeld, Type: pkt.Type, From: pkt.Sender})
 	return true
 }
 
