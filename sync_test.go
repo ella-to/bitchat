@@ -74,3 +74,30 @@ func TestSyncDisabled(t *testing.T) {
 		}
 	}
 }
+
+// SyncNow catches a late joiner up at once, before the first sync round
+// (which waits 1.5 s after a link comes up).
+func TestSyncNow(t *testing.T) {
+	net := memory.NewNetwork()
+	nodes := newTestNodesWith(t, map[string]transport.Transport{"A": net.Endpoint("A"), "B": net.Endpoint("B"), "C": net.Endpoint("C")},
+		func(c *Config) { c.SyncInterval = time.Hour })
+	a, b, c := nodes["A"], nodes["B"], nodes["C"]
+	if r := c.SyncNow(); r.Links != 0 {
+		t.Fatalf("no links yet, SyncNow reached %d", r.Links)
+	}
+	net.Connect("A", "B")
+	waitPeer(t, b, a.ID())
+	a.SendPublic("sent before C came")
+	waitFor(t, b, 5*time.Second, func(m PublicMessage) bool { return true })
+
+	net.Connect("B", "C")
+	waitPeer(t, c, b.ID())
+	start := time.Now()
+	if r := c.SyncNow(); r.Links != 1 {
+		t.Fatalf("SyncNow reached %d links, want 1", r.Links)
+	}
+	waitFor(t, c, 5*time.Second, func(m PublicMessage) bool { return m.Text == "sent before C came" })
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("caught up after %v: SyncNow did not sync at once", d)
+	}
+}
