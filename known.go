@@ -14,8 +14,9 @@ import (
 // address book) pins the contact's public identity with AddPeer. Pinned
 // peers are never forgotten or evicted, couriers can seal envelopes to them
 // before their first announce, and their signatures verify immediately.
-// Anything claiming a pinned peer's ID with different keys (an announce, a
-// handshake, a courier envelope) is rejected.
+// Anything claiming the ID of a peer whose keys are known (pinned or learned
+// from an announce, a handshake or a courier envelope) with different keys
+// is rejected.
 //
 // Signed broadcasts from a sender whose keys this node does not know yet
 // cannot be verified. Instead of surfacing them unverified, the node holds
@@ -91,11 +92,14 @@ func (n *Node) PeerIdentity(id PeerID) (*identity.PublicIdentity, bool) {
 	return p.pub, true
 }
 
-// keyConflictLocked reports whether pub claims the ID of a pinned peer
-// whose keys differ.
+// keyConflictLocked reports whether pub claims the ID of a peer whose keys
+// we already know and they differ. A peer ID is the first 8 bytes of the
+// hash of the peer's keys, so the keys behind an ID never legitimately
+// change; a mismatch means someone found (or is trying to find) another
+// key pair with the same short ID.
 func (n *Node) keyConflictLocked(id PeerID, pub *identity.PublicIdentity) bool {
 	p := n.peers[id]
-	return p != nil && p.pinned && p.pub != nil && !p.pub.Equal(pub)
+	return p != nil && p.pub != nil && !p.pub.Equal(pub)
 }
 
 // heldBackTypes are the signed broadcasts that wait for the sender's keys.
