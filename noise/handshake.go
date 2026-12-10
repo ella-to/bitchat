@@ -20,6 +20,9 @@ const (
 // Message sizes without application payload (payload adds len + 16 bytes,
 // except in message 1 where it is sent in the clear).
 const (
+	// EphemeralKeySize is the size of the ephemeral key that starts message 1.
+	EphemeralKeySize = ekSize
+
 	Msg1Size = ekSize
 	Msg2Size = ctSize + ekSize + tagLen + authLen + tagLen
 	Msg3Size = ctSize + tagLen + ekSize + tagLen + authLen + tagLen
@@ -129,6 +132,25 @@ func (h *Handshake) verifyTranscript(transcript []byte, auth []byte) error {
 	return nil
 }
 
+// EphemeralKey returns the initiator's ephemeral ML-KEM encapsulation key
+// for this handshake, generating it if necessary. It is the first
+// EphemeralKeySize bytes of message 1, so a caller can put something bound
+// to this exact handshake (e.g. a MAC over the key) into message 1's
+// payload before calling WriteMessage.
+func (h *Handshake) EphemeralKey() ([]byte, error) {
+	if !h.initiator || h.step != 0 {
+		return nil, ErrOutOfOrder
+	}
+	if h.e == nil {
+		e, err := mlkem.GenerateKey768()
+		if err != nil {
+			return nil, err
+		}
+		h.e = e
+	}
+	return h.e.EncapsulationKey().Bytes(), nil
+}
+
 // WriteMessage produces the next handshake message carrying payload.
 // Payload in message 1 is sent unencrypted; later payloads are encrypted.
 func (h *Handshake) WriteMessage(payload []byte) ([]byte, error) {
@@ -138,12 +160,10 @@ func (h *Handshake) WriteMessage(payload []byte) ([]byte, error) {
 	var out []byte
 	switch h.step {
 	case 0: // -> e
-		e, err := mlkem.GenerateKey768()
+		ek, err := h.EphemeralKey()
 		if err != nil {
 			return nil, err
 		}
-		h.e = e
-		ek := e.EncapsulationKey().Bytes()
 		h.ss.mixHash(ek)
 		out = append(out, ek...)
 
