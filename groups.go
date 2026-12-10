@@ -269,6 +269,14 @@ func (n *Node) handleGroupKey(from PeerID, t protocol.NoisePayloadType, data []b
 	st := m.State
 	n.mu.Lock()
 	g := n.groups[st.ID]
+	if g != nil && g.state.Creator != st.Creator {
+		// Group IDs travel in the clear in every group message. Without
+		// this check anyone could send a roster for an existing group ID
+		// naming themselves creator, and replace its members and key.
+		n.mu.Unlock()
+		n.reject(protocol.TypeGroupMessage, from, "group change by someone who is not its creator")
+		return
+	}
 	if g != nil && st.Epoch <= g.state.Epoch {
 		n.mu.Unlock()
 		return // stale or replayed
