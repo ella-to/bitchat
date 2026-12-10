@@ -242,4 +242,5 @@ try node.stop()
 | nothing found on the simulator | the simulator has no Bluetooth; use a device, or `node.useLAN("")` |
 | undefined `CB…` symbols at link time | add `CoreBluetooth.framework` to the target |
 | two iPhones in the background don't find each other | iOS limits background advertising; at least one app must be in the foreground |
+| messages in the background stop after a while | iOS ended the app for memory. With the background modes above, it starts the app again (without a window) when a neighbour turns up: make and start the node at launch, not when a screen appears. A user who swipes the app away ends that until they open it |
 | macOS CLI hears nothing | System Settings → Privacy & Security → Bluetooth → allow your terminal |
