@@ -72,7 +72,59 @@ enum SeedStore {
 }
 ```
 
-## 5. SwiftUI
+## 5. Save and restore state
+
+The library keeps keys in memory. If the app is killed without saving them,
+messages sent to you while it was closed cannot be read. `BitchatMesh` calls
+`onStateChanged` whenever something must be saved; also save when going to
+the background.
+
+```swift
+enum StateStore {
+    static var dir: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    }
+
+    static func load() -> BitchatMesh.SavedState {
+        func read(_ name: String) -> Data? { try? Data(contentsOf: dir.appendingPathComponent(name)) }
+        return .init(contacts: read("contacts"), groups: read("groups"), replay: read("replay"))
+    }
+
+    static func save(_ state: BitchatMesh.SavedState) {
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        func write(_ name: String, _ data: Data?) {
+            guard let data else { return }
+            // contacts and groups hold secret keys: encrypted at rest, atomic write
+            try? data.write(to: dir.appendingPathComponent(name), options: [.atomic, .completeFileProtection])
+        }
+        write("contacts", state.contacts)
+        write("groups", state.groups)
+        write("replay", state.replay)
+    }
+}
+
+// in your App / SceneDelegate, when moving to the background:
+// StateStore.save(model.mesh.exportState())
+```
+
+## 6. Contacts: invites and fingerprints
+
+The 16-character peer ID is an address, not proof of who someone is. Add
+contacts with an invite (a QR code) or by full fingerprint.
+
+```swift
+func contacts(mesh: BitchatMesh, scanned: Data, theirFingerprint: String) throws {
+    let invite = try mesh.createInvite()            // 65 bytes -> show as a QR code (one use, 24 h)
+    _ = invite
+    let peer = try mesh.acceptInvite(scanned)       // pins their fingerprint; pairs when nearby
+    _ = peer
+    try mesh.pinFingerprint(theirFingerprint)       // or: 64 hex characters exchanged out of band
+}
+```
+
+Show `node.fingerprint()` in your UI so two users can compare.
+
+## 7. SwiftUI
 
 ```swift
 import SwiftUI
@@ -94,7 +146,12 @@ final class ChatModel: ObservableObject {
             self?.peers = self?.mesh.peers.filter(\.online) ?? []
         }
         do {
-            try mesh.start(seed: try SeedStore.load(), nickname: nickname)
+            let options = MobileOptions()
+            options.nickname = nickname
+            options.rejectUnsigned = true                 // no unsigned messages under someone's name
+            options.requireOfflineForwardSecrecy = true   // offline messages only under ratcheting keys
+            mesh.onStateChanged = { StateStore.save($0) }  // keys in memory die with the app
+            try mesh.start(seed: try SeedStore.load(), options: options, restoring: StateStore.load())
             try mesh.useRelay("wss://relay.example/ws")   // optional internet bridge
         } catch {
             lines.append("error: \(error.localizedDescription)")
@@ -102,7 +159,20 @@ final class ChatModel: ObservableObject {
     }
 
     func send(_ text: String) { try? mesh.sendPublic(text) }
-    func send(_ text: String, to peer: BitchatMesh.Peer) { _ = try? mesh.sendPrivate(to: peer.id, text) }
+
+    // Delivery is not guaranteed: keep the message until onDelivered, resend under the same ID.
+    private var unconfirmed: [String: (peer: String, text: String)] = [:]
+
+    func send(_ text: String, to peer: BitchatMesh.Peer) {
+        guard let id = try? mesh.sendPrivate(to: peer.id, text) else { return }
+        unconfirmed[id] = (peer.id, text)
+        mesh.onDelivered = { [weak self] _, id in self?.unconfirmed[id] = nil }
+        mesh.onSendFailed = { [weak self] _, _, reason in self?.lines.append("not sent: \(reason)") }
+    }
+
+    func retryUnconfirmed() {                      // e.g. when a peer comes back
+        for (id, m) in unconfirmed { try? mesh.resendPrivate(to: m.peer, id: id, m.text) }
+    }
 }
 
 struct ChatView: View {
@@ -123,7 +193,7 @@ struct ChatView: View {
 }
 ```
 
-## 6. Channels, groups, voice
+## 8. Channels, groups, voice
 
 ```swift
 func features(mesh: BitchatMesh, bob: String, carol: String, opusFrames: [Data]) throws {
@@ -141,7 +211,7 @@ func features(mesh: BitchatMesh, bob: String, carol: String, opusFrames: [Data])
 }
 ```
 
-## 7. The raw API (without the wrapper)
+## 9. The raw API (without the wrapper)
 
 ```swift
 import Bitchat
