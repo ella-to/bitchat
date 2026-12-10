@@ -24,3 +24,4 @@ go run ./examples/01-hello-mesh
 | 14 | [voice](14-voice) | push-to-talk burst with a single signature | none |
 | 15 | [privacy](15-privacy) | rotating addresses; friends recognise, strangers can't | none |
 | 16 | [relay](16-relay) | host a WebSocket relay and connect two nodes through it | none (localhost) |
+| 17 | [invite](17-invite) | two privacy-mode nodes pair with a 65-byte invite | none |
