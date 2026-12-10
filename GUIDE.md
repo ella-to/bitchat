@@ -300,6 +300,7 @@ bitchat.Config{
 	AnnounceInterval:      30 * time.Second,   // presence (~6.5 KB each)
 	PeerTimeout:           90 * time.Second,
 	DisableMessageSigning: false,              // true saves 3.3 KB per public message
+	RejectUnsigned:        false,              // true drops broadcasts without a valid signature
 	MaxFrameSize:          512,                // bigger frames are fragmented
 	RelayJitter:           80 * time.Millisecond,
 	HandshakeTimeout:      30 * time.Second,

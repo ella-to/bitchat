@@ -305,6 +305,16 @@ func (n *Node) verifiedSender(pkt *protocol.Packet) (nick string, verified, ok b
 	return nick, true, true
 }
 
+// acceptUnsigned applies Config.RejectUnsigned to a broadcast whose
+// signature did not verify (missing, or the sender's keys are unknown).
+func (n *Node) acceptUnsigned(pkt *protocol.Packet, verified bool) bool {
+	if verified || !n.cfg.RejectUnsigned {
+		return true
+	}
+	n.reject(pkt.Type, pkt.Sender, "not signed")
+	return false
+}
+
 // senderID resolves the identity behind a packet's sender address.
 func (n *Node) senderID(pkt *protocol.Packet) PeerID {
 	n.mu.Lock()
@@ -329,8 +339,14 @@ func (n *Node) handlePublicMessage(pkt *protocol.Packet, frame []byte) {
 		n.reject(pkt.Type, pkt.Sender, "bad signature")
 		return
 	}
+	if !n.acceptUnsigned(pkt, verified) {
+		return
+	}
+	id, first := n.firstContent(pkt)
+	if !first {
+		return // the same message in another encoding
+	}
 	n.syncs.add(pkt, frame)
-	id := protocol.FrameID(frame)
 	n.events.push(PublicMessage{
 		ID:        hex.EncodeToString(id[:]),
 		From:      n.senderID(pkt),
@@ -347,7 +363,10 @@ func (n *Node) handlePublicFile(pkt *protocol.Packet) {
 		return
 	}
 	nick, verified, ok := n.verifiedSender(pkt)
-	if !ok {
+	if !ok || !n.acceptUnsigned(pkt, verified) {
+		return
+	}
+	if _, first := n.firstContent(pkt); !first {
 		return
 	}
 	n.events.push(FileReceived{From: n.senderID(pkt), Nickname: nick, Verified: verified, File: *f})

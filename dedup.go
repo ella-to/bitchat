@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"sync"
 	"time"
+
+	"ella.to/bitchat/protocol"
 )
 
 // dedup is a bounded, time-limited set of frame IDs used to drop packets
@@ -33,6 +35,18 @@ func (n *Node) firstDelivery(from PeerID, msgID string) bool {
 	var k [16]byte
 	copy(k[:], h[:])
 	return n.delivered.add(k, time.Now())
+}
+
+// firstContent reports whether a verified broadcast is new, whatever its
+// wire encoding, and returns its content ID. Call it only after the
+// signature (if any) has been checked: recording an ID earlier would let a
+// forged copy suppress the genuine message.
+func (n *Node) firstContent(pkt *protocol.Packet) ([16]byte, bool) {
+	id, err := protocol.ContentID(pkt)
+	if err != nil {
+		return id, false
+	}
+	return id, n.content.add(id, time.Now())
 }
 
 // add records id and reports whether it was new.

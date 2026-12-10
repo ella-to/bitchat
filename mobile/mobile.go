@@ -96,6 +96,9 @@ type Options struct {
 	Courier bool
 	// DisableMessageSigning saves 3.3 KB per public message.
 	DisableMessageSigning bool
+	// RejectUnsigned drops public, channel and group messages that do not
+	// carry a valid signature (anyone can forge those under any name).
+	RejectUnsigned bool
 	// AnnounceIntervalSeconds (0 = default 30).
 	AnnounceIntervalSeconds int
 }
@@ -135,6 +138,7 @@ func NewNodeWithOptions(seed []byte, o *Options) (*Node, error) {
 		Privacy:               o.Privacy,
 		Courier:               o.Courier,
 		DisableMessageSigning: o.DisableMessageSigning,
+		RejectUnsigned:        o.RejectUnsigned,
 		AnnounceInterval:      time.Duration(o.AnnounceIntervalSeconds) * time.Second,
 	})
 	if err != nil {

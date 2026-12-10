@@ -350,8 +350,11 @@ func (n *Node) openGroup(pkt *protocol.Packet, frame []byte) (gid GroupID, from 
 		return
 	}
 	nick, verified, ok := n.verifiedSender(pkt)
-	if !ok {
+	if !ok || !n.acceptUnsigned(pkt, verified) {
 		return // forged signature
+	}
+	if _, first := n.firstContent(pkt); !first {
+		return // the same message in another encoding
 	}
 	n.syncs.add(pkt, frame) // members that are away can catch up via any node
 

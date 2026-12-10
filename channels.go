@@ -119,8 +119,12 @@ func (n *Node) handleChannelMessage(pkt *protocol.Packet, frame []byte) {
 		return
 	}
 	nick, verified, ok := n.verifiedSender(pkt)
-	if !ok {
+	if !ok || !n.acceptUnsigned(pkt, verified) {
 		return
+	}
+	id, first := n.firstContent(pkt)
+	if !first {
+		return // the same message in another encoding
 	}
 	n.syncs.add(pkt, frame)
 	n.mu.Lock()
@@ -129,7 +133,6 @@ func (n *Node) handleChannelMessage(pkt *protocol.Packet, frame []byte) {
 	if !joined {
 		return
 	}
-	id := protocol.FrameID(frame)
 	n.events.push(ChannelMessage{
 		Channel: m.Channel, ID: hex.EncodeToString(id[:]), From: n.senderID(pkt), Nickname: nick,
 		Text: m.Text, Timestamp: time.UnixMilli(int64(pkt.Timestamp)), Verified: verified,

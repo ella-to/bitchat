@@ -87,6 +87,13 @@ type Config struct {
 	// DisableMessageSigning skips the 3309-byte ML-DSA signature on public
 	// messages and files (announces and leaves are always signed).
 	DisableMessageSigning bool
+	// RejectUnsigned drops public, channel and group messages and files
+	// that do not carry a valid signature, instead of delivering them with
+	// Verified == false. Without a signature anyone can write a message
+	// under any sender's name, so messaging apps should enable this unless
+	// they talk to peers that do not sign (privacy mode, or
+	// DisableMessageSigning).
+	RejectUnsigned bool
 	// MaxFrameSize: frames larger than this are fragmented (default 512).
 	MaxFrameSize int
 	// FragmentChunk is the payload carried per fragment
@@ -270,12 +277,14 @@ type Node struct {
 	parked      map[PeerID][]parkedPacket
 	parkedCount int
 	ttl         atomic.Uint32 // hop limit of originated packets (Config.TTL)
+	leaving     atomic.Bool   // Close has begun: no more announces
 
 	transports []transport.Transport
 	seen       *dedup
 	syncs      *syncStore
 	couriers   *courierStore // nil unless Config.Courier
 	delivered  *dedup        // private message IDs already delivered (per sender)
+	content    *dedup        // broadcasts already delivered, by content (any encoding)
 	reasm      *protocol.Reassembler
 	events     *eventQueue
 	stop       chan struct{}
@@ -341,7 +350,8 @@ func New(cfg Config) (*Node, error) {
 		seen:            newDedup(max(16384, 4*cfg.MaxSyncItems), cfg.SyncWindow+cfg.MaxClockSkew),
 		syncs:           newSyncStore(cfg.MaxSyncItems, cfg.MaxSyncBytes, cfg.SyncWindow),
 		lastSyncResp:    map[linkKey]time.Time{},
-		delivered:       newDedup(4096, 24*time.Hour),
+		delivered:       newDedup(65536, maxCourierTTL+2*time.Hour),
+		content:         newDedup(max(16384, 4*cfg.MaxSyncItems), cfg.SyncWindow+cfg.MaxClockSkew),
 		reasm:           protocol.NewReassembler(),
 		events:          newEventQueue(10000),
 		stop:            make(chan struct{}),

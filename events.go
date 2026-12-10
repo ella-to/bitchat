@@ -27,7 +27,7 @@ type PeerLeft struct {
 
 // PublicMessage is a broadcast chat message.
 type PublicMessage struct {
-	ID        string // stable across the mesh (derived from the frame)
+	ID        string // the same on every node, whatever the wire encoding (content ID)
 	From      PeerID
 	Nickname  string
 	Text      string

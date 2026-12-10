@@ -271,6 +271,33 @@ func FrameID(frame []byte) [16]byte {
 	return id
 }
 
+// ContentID identifies a packet by what it says rather than by how it is
+// encoded: it hashes the canonical signing bytes (TTL 0, no compression, no
+// padding) plus whether the packet is signed.
+//
+// FrameID covers the exact bytes on the wire, which anyone can change
+// without touching the signed content (append valid padding, recompress),
+// so it cannot tell that two frames carry the same message. ContentID can.
+// Signed and unsigned copies deliberately get different IDs: otherwise an
+// unsigned copy sent first would suppress the signed original.
+func ContentID(p *Packet) ([16]byte, error) {
+	var id [16]byte
+	b, err := p.SigningBytes()
+	if err != nil {
+		return id, err
+	}
+	h := sha256.New()
+	h.Write([]byte("bitchat-pq/v1/content"))
+	if len(p.Signature) > 0 {
+		h.Write([]byte{1})
+	} else {
+		h.Write([]byte{0})
+	}
+	h.Write(b)
+	copy(id[:], h.Sum(nil))
+	return id, nil
+}
+
 func deflate(in []byte) ([]byte, bool) {
 	var buf bytes.Buffer
 	w, err := flate.NewWriter(&buf, flate.DefaultCompression)
