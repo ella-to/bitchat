@@ -299,29 +299,41 @@ func TestKeysBehindAnIDNeverChange(t *testing.T) {
 	}
 }
 
-// The stricter identity rule must not break the legitimate case: a node may
-// still open a session with an anonymous privacy-mode address, and learns
-// who is behind it only through the handshake.
-func TestHandshakeToAnonymousAddressStillWorks(t *testing.T) {
-	net := memory.NewNetwork()
-	nodes := newTestNodesWith(t, map[string]transport.Transport{"A": net.Endpoint("A"), "B": net.Endpoint("B")},
-		func(c *Config) { c.Privacy = c.Nickname == "A" })
-	a, b := nodes["A"], nodes["B"]
-	net.Connect("A", "B")
+// With PrivacyAnswerStrangers a node may still open a session with an
+// anonymous privacy-mode address, and learns who is behind it only through
+// the handshake. By default the privacy-mode node stays silent.
+func TestHandshakeToAnonymousAddress(t *testing.T) {
+	for _, open := range []bool{true, false} {
+		net := memory.NewNetwork()
+		nodes := newTestNodesWith(t, map[string]transport.Transport{"A": net.Endpoint("A"), "B": net.Endpoint("B")},
+			func(c *Config) {
+				c.Privacy = c.Nickname == "A"
+				c.PrivacyAnswerStrangers = open
+			})
+		a, b := nodes["A"], nodes["B"]
+		net.Connect("A", "B")
 
-	anon := a.Address()
-	waitUntil(t, 10*time.Second, func() bool { p, ok := b.Peer(anon); return ok && p.Anonymous && p.Online })
-	if err := b.Connect(anon); err != nil {
-		t.Fatal(err)
+		anon := a.Address()
+		waitUntil(t, 10*time.Second, func() bool { p, ok := b.Peer(anon); return ok && p.Anonymous && p.Online })
+		if err := b.Connect(anon); err != nil {
+			t.Fatal(err)
+		}
+		if !open {
+			noEvent[SessionEstablished](t, b, 1500*time.Millisecond)
+			if _, known := b.Peer(a.ID()); known {
+				t.Fatal("a stranger learned the identity of a privacy-mode node")
+			}
+			continue
+		}
+		e := waitFor(t, b, 10*time.Second, func(e SessionEstablished) bool { return true })
+		if e.PeerID != a.ID() || e.Fingerprint != a.Fingerprint() {
+			t.Fatalf("session is with %s, want A's identity", e.PeerID)
+		}
+		if _, err := b.SendPrivate(a.ID(), "found you"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, a, 10*time.Second, func(m PrivateMessage) bool { return m.Text == "found you" && m.From == b.ID() })
 	}
-	e := waitFor(t, b, 10*time.Second, func(e SessionEstablished) bool { return true })
-	if e.PeerID != a.ID() || e.Fingerprint != a.Fingerprint() {
-		t.Fatalf("session is with %s, want A's identity", e.PeerID)
-	}
-	if _, err := b.SendPrivate(a.ID(), "found you"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, a, 10*time.Second, func(m PrivateMessage) bool { return m.Text == "found you" && m.From == b.ID() })
 }
 
 // With RejectUnsigned, a message nobody signed is dropped instead of being
