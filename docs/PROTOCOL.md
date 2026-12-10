@@ -71,6 +71,13 @@ offset size field
 * **Frame ID** for duplicate suppression: `SHA-256(frame without byte 2)[0:16]`
   (byte 2 is the TTL). Relays forward frames byte-for-byte with only the TTL
   byte changed, so the ID is stable across the mesh.
+* **Content ID**: `SHA-256("bitchat-pq/v1/content" || signed (0|1) || SigningBytes)[0:16]`.
+  The frame ID covers the wire bytes, which anyone can change without
+  breaking the signature (append valid padding, recompress). Receivers
+  therefore deliver each broadcast (message, file, channel and group
+  traffic) once per content ID, and only record the ID after the signature
+  verified, so a forged copy cannot suppress the genuine one. It is also the
+  ID applications see for public and channel messages.
 
 ## 3. Message types
 
@@ -95,6 +102,9 @@ offset size field
 Timestamps: packets more than 10 minutes in the future or older than the
 sync window (30 minutes) are dropped; duplicate suppression remembers frame
 IDs for that whole window.
+
+A `leave` is honoured only while it is fresh (within the peer timeout) and
+newer than the sender's latest announce; an older one is a replay.
 
 ## 4. Announce
 
@@ -173,7 +183,13 @@ Tokens:
   where `h` is the handshake hash just before this token and `role` is `'R'`
   (message 2) or `'I'` (message 3). The receiver verifies the signature,
   builds the peer identity from `(s, dsaPK)` and **requires its peer ID to
-  equal the packet's sender ID**.
+  equal the packet's sender ID**. The only exception is a rotating
+  privacy-mode address (§16): a responder may bind an address it knows
+  nothing about to the identity proven there, and an initiator only does so
+  for an address it saw announced anonymously. An initiator that asked for
+  an identity ID never accepts another identity in its place. The full keys
+  behind an ID, once known, never change: a handshake, announce or envelope
+  presenting other keys for that ID is rejected.
 
 Every message ends with `EncryptAndHash(payload)` (currently empty).
 Sizes without payload: 1184, 7566, 7582, 1104 bytes (~17.5 KB total,
@@ -195,7 +211,7 @@ initiator's under keys only the responder's static key can derive).
 ```
 epoch u16 || counter u48 (big-endian, 8 bytes) ||
 ChaCha20-Poly1305(k_epoch, 32 zero bits || LE64(counter), ad, plaintext)
-ad        = senderAddress || recipientAddress
+ad        = senderAddress || recipientAddress || packet timestamp (u64)
 plaintext = noisePayloadType u8 || data
 ```
 
@@ -305,21 +321,25 @@ The creator owns the roster and a 32-byte group key. It distributes
 key; state = id, name, creator, epoch, members) over pairwise sessions or
 courier envelopes. Members accept them only from the creator and only with
 a higher epoch; an update without the recipient (and without a key) means it
-was removed. Removing members rotates the key.
+was removed. A roster for an existing group ID that names a different
+creator is rejected (group IDs are public, so this is what stops a
+takeover). Removing members rotates the key.
 
 ```
 groupMessage payload = groupID [16] || epoch u32 || nonce [24] ||
                        XChaCha20-Poly1305(key_epoch, nonce, privateMessageTLV,
-                                          ad = "bitchat-pq/v1/group" || groupID || epoch || senderAddress)
+                                          ad = "bitchat-pq/v1/group" || groupID || epoch ||
+                                               senderAddress || packet timestamp (u64))
 ```
 
 Group messages are flooded, ML-DSA signed by default, and kept in gossip
 sync so members catch up through any node. Receivers keep the previous
-epoch's key for late messages.
+epoch's key only for the sync window plus clock skew after a rotation
+(removed members still hold it), then erase it.
 
-`groupFile` (0x26) carries a File TLV (§8) the same way, with
-`ad = "bitchat-pq/v1/group-file" || groupID || epoch || senderAddress`, so a
-file can never be replayed as a message or vice versa.
+`groupFile` (0x26) carries a File TLV (§8) the same way, with the label
+`"bitchat-pq/v1/group-file"` in the associated data, so a file can never be
+replayed as a message or vice versa.
 
 ## 14. Channels
 
