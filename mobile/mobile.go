@@ -110,6 +110,15 @@ type Options struct {
 	AnnounceIntervalSeconds int
 }
 
+// StateListener is told when state the app must persist changed. It is
+// separate from Listener so existing Listener implementations keep
+// compiling; register it with Node.SetStateListener before Start.
+type StateListener interface {
+	// OnContactsChanged: save ExportContacts now (see the Go docs of
+	// bitchat.ContactsChanged).
+	OnContactsChanged()
+}
+
 // NewIdentitySeed returns a fresh 32-byte identity seed. Store it in the
 // Keychain / Android Keystore-protected storage.
 func NewIdentitySeed() ([]byte, error) {
@@ -122,8 +131,13 @@ func NewIdentitySeed() ([]byte, error) {
 
 // Node is a mesh node.
 type Node struct {
-	n *bitchat.Node
+	n     *bitchat.Node
+	state StateListener
 }
+
+// SetStateListener registers a listener for "save your state" hints. Call
+// it before Start.
+func (m *Node) SetStateListener(l StateListener) { m.state = l }
 
 // NewNode creates a node from a 32-byte identity seed.
 func NewNode(seed []byte, nickname string) (*Node, error) {
@@ -203,7 +217,7 @@ func (m *Node) Start(l Listener) error {
 	if err := m.n.Start(); err != nil {
 		return err
 	}
-	go dispatch(m.n.Events(), l)
+	go dispatch(m.n.Events(), l, m.state)
 	return nil
 }
 
@@ -303,7 +317,7 @@ func (m *Node) PeersJSON() string {
 	return string(b)
 }
 
-func dispatch(evs <-chan bitchat.Event, l Listener) {
+func dispatch(evs <-chan bitchat.Event, l Listener, state StateListener) {
 	ms := func(t time.Time) int64 { return t.UnixMilli() }
 	for ev := range evs {
 		switch e := ev.(type) {
@@ -329,6 +343,10 @@ func dispatch(evs <-chan bitchat.Event, l Listener) {
 			l.OnData(e.From.String(), e.Data)
 		case bitchat.SendFailed:
 			l.OnSendFailed(e.PeerID.String(), e.MessageID, e.Reason)
+		case bitchat.ContactsChanged:
+			if state != nil {
+				state.OnContactsChanged()
+			}
 		case bitchat.LinkChanged:
 			l.OnLink(e.Transport, e.Link, e.Up)
 		case bitchat.ChannelMessage:
