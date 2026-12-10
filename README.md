@@ -22,7 +22,7 @@ The full wire spec is in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 | Mesh | BLE flooding with TTL, dedup, fragmentation, **source routing**, **gossip sync** for late joiners |
 | Messaging | public, private (E2E), files, receipts, opaque app data |
 | Sessions | pqXX handshake (ML-KEM-768 + ML-DSA-65), **key ratcheting** every 10 min, fresh handshake daily |
-| Offline | **store-and-forward couriers**: messages sealed to the recipient's ML-KEM key |
+| Offline | **store-and-forward couriers**; **forward secret** after a live session (hourly key ratchet, 26 h window) |
 | Groups | **private groups** with creator-managed rosters and key rotation |
 | Channels | **named and geohash location channels** |
 | Voice | **push-to-talk** bursts (codec-agnostic, one signature per burst) |
@@ -182,7 +182,8 @@ PQ keys and signatures are large, and BLE is slow (tens of KB/s at best):
 | signature on a public message | +3309 B (disable with `DisableMessageSigning`) |
 | full pqXX handshake (4 messages) | ~17.5 KB, once per peer pair |
 | private message overhead | 24 B (8 B nonce + 16 B tag) |
-| courier envelope (offline message) | ~7.6 KB |
+| offline message, forward secret (after a live session) | ~80 B + message |
+| offline message, long-term-key fallback | ~7.6 KB |
 | gossip sync filter (1000 packets) | ~2 KB |
 | privacy announce (16 tags) | ~150 B |
 

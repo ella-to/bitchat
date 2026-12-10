@@ -119,15 +119,47 @@ peer := event.From                   // or any event / PeerInfo
 
 ## Offline peers (couriers)
 
-Nothing to do: a private message to a known peer who is offline is sealed
-to their ML-KEM key and stored by courier nodes (relays, or any node with
-`Courier: true`). It is delivered when they come back.
+Nothing to do: a private message to a known peer who is offline is stored
+by courier nodes (relays, or any node with `Courier: true`) and delivered
+when they come back.
 
 ```go
 bitchat.Config{Courier: true}           // this node stores envelopes for others
 
 case bitchat.PrivateMessage:
 	if e.ViaCourier { /* sent while you were away */ }
+```
+
+Peers that have talked live exchange *offline keys* that ratchet every hour:
+an offline message older than 26 hours cannot be decrypted by anyone, even
+with every key from both phones. Those keys must survive a restart:
+
+```go
+// after SessionEstablished, and when going to the background
+contacts, _ := node.ExportContacts()     // secrets inside: store encrypted
+replay, _ := node.ExportReplayState()    // no secrets, ~8 bytes per delivered message
+
+// before node.Start()
+node.ImportContacts(contacts)
+node.ImportReplayState(replay)           // a recorded message cannot be replayed after a restart
+```
+
+A peer you never had a session with gets an envelope sealed to its
+long-term key instead (readable later by whoever steals that key):
+
+```go
+bitchat.Config{RequireOfflineForwardSecrecy: true}   // never do that; wait for a session
+```
+
+## Identity: IDs are addresses, fingerprints are identities
+
+```go
+node.ID()            // 8 bytes: routes packets, not proof of who someone is
+node.Fingerprint()   // 32 bytes (64 hex): exchange THIS for contacts
+
+id, _ := node.PinFingerprint(theirFingerprint)   // keys for that ID must hash to it
+id, _ := node.AcceptInvite(invite)               // an invite pins the fingerprint too
+id, _ := node.AddPeer(theirPublicIdentity, "bob") // or pin the full keys
 ```
 
 ## Internet relays
@@ -425,5 +457,6 @@ hello                     broadcast
 | private message overhead | 24 |
 | max message / file | 32 K / 1 M |
 | max hops (TTL) | 7 |
-| courier envelope | ~7.6 K |
+| offline message (forward secret) | ~80 + message |
+| offline message (long-term-key fallback) | ~7.6 K |
 | sync filter (1000 packets) | ~2 K |

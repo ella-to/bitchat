@@ -227,7 +227,8 @@ security.
 Payload types: `0x01` private message (TLV `0x00` id, `0x01` content;
 2-byte lengths), `0x02` read receipt, `0x03` delivered, `0x06` group invite,
 `0x07` group update (§13), `0x08` voice packet (§15), `0x20` private file,
-`0x30` recognition secret (§16), `0x7F` opaque application data. Receivers
+`0x30` recognition secret (§16), `0x31` offline key and `0x32` its
+acknowledgement (§12), `0x7F` opaque application data. Receivers
 acknowledge messages and files with `delivered` and deduplicate by message
 ID. Traffic that cannot be decrypted triggers a (rate-limited) new handshake.
 
@@ -288,8 +289,40 @@ flood it live. 1000 IDs ≈ 2 KB, false positive rate 1/16384.
 
 ## 12. Couriers (store and forward)
 
-A private payload for a peer whose keys are known but who is offline is
-sealed to its static ML-KEM key:
+**Forward-secret envelopes.** After a session is established, each side
+hands the other an *offline key* inside the session (payload `0x31`:
+`generation [8] || epoch u32 || chainKey [32]`), acknowledged with `0x32`
+(`generation`) and re-sent until acknowledged. The initiator sends it at
+once; the responder waits until it has decrypted something in the session
+(what it sends right behind the last handshake message could overtake it).
+The key ratchets with the clock, one step per hour:
+
+```
+chain_0     = HKDF(seed, "bitchat-pq/v1/offline-chain")        generation = HKDF(seed, "bitchat-pq/v1/offline-id")[0:8]
+chain_{h+1} = HKDF(chain_h, "bitchat-pq/v1/offline-step")      epoch = hours since the Unix epoch
+messageKey  = HKDF(chain_h, "bitchat-pq/v1/offline-msg" || id)
+
+sealed = 0x03 || id [16] || expiry u64 ms (≤ 24 h) || generation [8] || epoch u32 || nonce [24] ||
+         XChaCha20-Poly1305(messageKey, nonce, noisePayload,
+                            ad = "bitchat-pq/v1/offline" || header || sender || recipient || packet timestamp)
+```
+
+The sender keeps only the current hour's chain key; the recipient keeps 26
+hours (an envelope lives at most 24) and erases the rest, so an older
+envelope cannot be decrypted with anything left on either device. The
+ratchet depends only on the key and the time, so restoring an older backup
+loses nothing. The recipient creates the key and stores it before sending
+it, keeps up to 4 generations, and retires older ones 26 hours after the
+sender first uses a newer one. The offline key authenticates the sender, so
+a sealed envelope carries no public keys and no signature (about 80 bytes
+plus the message) and its packet is unsigned; couriers cannot check it and
+rely on their storage limits. Offline keys and recognition secrets are only
+accepted from a live session, never from an envelope.
+
+**Long-term-key envelopes (fallback).** Without an offline key (the two
+never had a session), a payload is sealed to the recipient's static ML-KEM
+key. It is readable by whoever later obtains that key; senders can refuse
+this fallback (`RequireOfflineForwardSecrecy`).
 
 ```
 deposit = 0x01 || id [16] || expiry u64 ms (≤ 24 h) || senderKEM [1184] || senderDSA [1952] ||
