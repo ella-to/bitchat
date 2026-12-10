@@ -2,6 +2,7 @@ package bitchat
 
 import (
 	"bytes"
+	"encoding/hex"
 	"testing"
 	"time"
 
@@ -392,4 +393,35 @@ func TestOldGroupKeyExpires(t *testing.T) {
 	a.mu.Unlock()
 	a.SendGroup(gid, "current key")
 	waitFor(t, b, 5*time.Second, func(m GroupMessage) bool { return m.Text == "current key" })
+}
+
+// Pinning a full fingerprint turns the 8-byte peer ID from "whoever hashes
+// to these 64 bits" into one exact key pair.
+func TestPinFingerprint(t *testing.T) {
+	a, _ := soloNode(t, "A")
+	genuine, _ := identity.Generate()
+	impostor, _ := identity.Generate()
+
+	id, err := a.PinFingerprint(genuine.Public().FingerprintHex())
+	if err != nil || id != genuine.PeerID() {
+		t.Fatalf("pin: %v", err)
+	}
+	a.mu.Lock()
+	rejects := a.keyConflictLocked(id, impostor.Public()) // same short ID, other keys
+	accepts := !a.keyConflictLocked(id, genuine.Public())
+	a.mu.Unlock()
+	if !rejects || !accepts {
+		t.Fatalf("pinned fingerprint not enforced (rejects impostor=%v, accepts genuine=%v)", rejects, accepts)
+	}
+	if _, err := a.PinFingerprint("abcd"); err == nil {
+		t.Fatal("short fingerprint accepted")
+	}
+	// A fingerprint that contradicts keys we already hold is refused.
+	other, _ := identity.Generate()
+	a.AddPeer(other.Public(), "other")
+	wrong := other.Public().Fingerprint()
+	wrong[31] ^= 1
+	if _, err := a.PinFingerprint(hex.EncodeToString(wrong[:])); err == nil {
+		t.Fatal("fingerprint contradicting known keys accepted")
+	}
 }

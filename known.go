@@ -2,6 +2,7 @@ package bitchat
 
 import (
 	"bytes"
+	"encoding/hex"
 	"errors"
 	"time"
 
@@ -68,6 +69,37 @@ func (n *Node) AddPeer(pub *identity.PublicIdentity, nickname string) (PeerID, e
 	}
 	n.mu.Unlock()
 	n.releaseParked(id)
+	return id, nil
+}
+
+// PinFingerprint records the full identity fingerprint (64 hex characters,
+// as returned by Fingerprint) of a contact learned out of band, before its
+// keys are known, and returns its peer ID.
+//
+// A peer ID is only the first 8 bytes of the fingerprint: enough to route
+// packets, not enough to identify someone (64 bits can be matched by brute
+// force with enough computing power). Exchange and pin full fingerprints for
+// contacts that matter. From then on any keys presented for that ID, in an
+// announce, a handshake or an envelope, must hash to exactly this
+// fingerprint.
+func (n *Node) PinFingerprint(fingerprint string) (PeerID, error) {
+	fp, err := hex.DecodeString(fingerprint)
+	if err != nil || len(fp) != identity.FingerprintSize {
+		return PeerID{}, errors.New("bitchat: a fingerprint is 64 hex characters")
+	}
+	var id PeerID
+	copy(id[:], fp)
+	if id == n.me {
+		return id, errors.New("bitchat: this is your own fingerprint")
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if p := n.peers[id]; p != nil && p.pub != nil {
+		if known := p.pub.Fingerprint(); !bytes.Equal(known[:], fp) {
+			return id, errors.New("bitchat: the keys known for this peer ID have a different fingerprint")
+		}
+	}
+	n.contactLocked(id).fp = fp
 	return id, nil
 }
 
