@@ -98,6 +98,9 @@ type Options struct {
 	PrivacyAnswerStrangers bool
 	// Courier stores messages for offline peers (always-on devices).
 	Courier bool
+	// RequireOfflineForwardSecrecy never falls back to sealing an offline
+	// message to the recipient's long-term key (see bitchat.Config).
+	RequireOfflineForwardSecrecy bool
 	// DisableMessageSigning saves 3.3 KB per public message.
 	DisableMessageSigning bool
 	// RejectUnsigned drops public, channel and group messages that do not
@@ -137,14 +140,15 @@ func NewNodeWithOptions(seed []byte, o *Options) (*Node, error) {
 		return nil, err
 	}
 	n, err := bitchat.New(bitchat.Config{
-		Identity:               id,
-		Nickname:               o.Nickname,
-		Privacy:                o.Privacy,
-		PrivacyAnswerStrangers: o.PrivacyAnswerStrangers,
-		Courier:                o.Courier,
-		DisableMessageSigning:  o.DisableMessageSigning,
-		RejectUnsigned:         o.RejectUnsigned,
-		AnnounceInterval:       time.Duration(o.AnnounceIntervalSeconds) * time.Second,
+		Identity:                     id,
+		Nickname:                     o.Nickname,
+		Privacy:                      o.Privacy,
+		PrivacyAnswerStrangers:       o.PrivacyAnswerStrangers,
+		Courier:                      o.Courier,
+		DisableMessageSigning:        o.DisableMessageSigning,
+		RequireOfflineForwardSecrecy: o.RequireOfflineForwardSecrecy,
+		RejectUnsigned:               o.RejectUnsigned,
+		AnnounceInterval:             time.Duration(o.AnnounceIntervalSeconds) * time.Second,
 	})
 	if err != nil {
 		return nil, err

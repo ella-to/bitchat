@@ -147,7 +147,24 @@ func (m *Node) AcceptInvite(invite []byte) (string, error) {
 	return id.String(), err
 }
 
-// ExportContacts / ImportContacts persist privacy-mode contacts.
+// PinFingerprint records a contact's full fingerprint (64 hex characters)
+// learned out of band and returns its peer ID. Keys later presented for
+// that ID must match it. The 8-byte peer ID alone is an address, not proof
+// of identity.
+func (m *Node) PinFingerprint(fingerprint string) (string, error) {
+	id, err := m.n.PinFingerprint(fingerprint)
+	return id.String(), err
+}
+
+// ExportReplayState / ImportReplayState persist the memory of deliveries
+// already made, so a recorded offline message cannot be replayed after a
+// restart. Small, and contains no secrets.
+func (m *Node) ExportReplayState() ([]byte, error) { return m.n.ExportReplayState() }
+func (m *Node) ImportReplayState(b []byte) error   { return m.n.ImportReplayState(b) }
+
+// ExportContacts / ImportContacts persist contacts with their secrets:
+// privacy-mode recognition secrets and the keys for forward-secret offline
+// messages. Save after sessions are established and when backgrounding.
 func (m *Node) ExportContacts() ([]byte, error) { return m.n.ExportContacts() }
 func (m *Node) ImportContacts(b []byte) error   { return m.n.ImportContacts(b) }
 
