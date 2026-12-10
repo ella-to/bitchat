@@ -206,6 +206,16 @@ func (n *Node) handleAnnounceV2(pkt *protocol.Packet, ingress linkKey, outerTTL 
 			break
 		}
 	}
+	if match == nil {
+		// Presence packets are unsigned. One that claims the address of a
+		// peer who proved its identity (the ID is the hash of its keys)
+		// is a spoof: it must not touch that peer's state or routes.
+		if known := n.peers[addr]; known != nil && known.pub != nil {
+			n.mu.Unlock()
+			n.reject(pkt.Type, addr, "unsigned presence for a known identity")
+			return
+		}
+	}
 	key := addr
 	if match != nil {
 		key = match.id
