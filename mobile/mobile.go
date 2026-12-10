@@ -249,6 +249,18 @@ func (m *Node) SendPrivate(peerID, text string) (string, error) {
 	return m.n.SendPrivate(id, text)
 }
 
+// ResendPrivate sends a private message again under the ID SendPrivate
+// returned. Use it when no OnDelivered came: the receiver shows the message
+// once and acknowledges again.
+func (m *Node) ResendPrivate(peerID, messageID, text string) error {
+	id, err := bitchat.ParsePeerID(peerID)
+	if err != nil {
+		return err
+	}
+	_, err = m.n.SendPrivateID(id, messageID, text)
+	return err
+}
+
 // SendReadReceipt marks a received private message as read.
 func (m *Node) SendReadReceipt(peerID, messageID string) error {
 	id, err := bitchat.ParsePeerID(peerID)
