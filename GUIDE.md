@@ -2,6 +2,9 @@
 
 Mobile: [Android](platform/android/GUIDE.md) · [iOS / macOS](platform/ios/GUIDE.md) · runnable code: [examples/](examples)
 
+Building an app (or pointing a coding agent at one)? Read [AGENTS.md](AGENTS.md) first:
+the lifecycle, what to save, the settings to turn on, and the mistakes to avoid.
+
 ```sh
 go get ella.to/bitchat      # Go 1.26+
 ```
@@ -51,6 +54,38 @@ func main() {
 
 ---
 
+## App lifecycle: restore, run, save
+
+The library keeps keys in memory. Your app must save them, or messages sent
+to you while the app was closed cannot be read. Full program:
+[examples/18-app-lifecycle](examples/18-app-lifecycle).
+
+```go
+node, _ := bitchat.New(cfg)
+
+node.ImportContacts(contacts)       // 1. restore BEFORE Start
+node.ImportGroups(groups)
+node.ImportReplayState(replay)
+node.ImportCarried(carried)
+node.Start()
+
+for ev := range node.Events() {     // 2. save when the node says so
+	switch ev.(type) {
+	case bitchat.ContactsChanged:
+		b, _ := node.ExportContacts()       // secrets: encrypt at rest
+		write("contacts", b)
+	case bitchat.GroupJoined, bitchat.GroupUpdated, bitchat.GroupRemoved:
+		b, _ := node.ExportGroups()         // secrets
+		write("groups", b)
+	case bitchat.PrivateMessage:
+		b, _ := node.ExportReplayState()    // no secrets
+		write("replay", b)
+	}
+}
+
+// 3. on background / exit: save all four (ExportCarried too), then node.Close() on exit
+```
+
 ## Identity
 
 ```go
@@ -80,6 +115,7 @@ for ev := range node.Events() {
 	case bitchat.SessionEstablished: // e.PeerID, e.Fingerprint, e.HandshakeHash
 	case bitchat.SendFailed:         // e.PeerID, e.MessageID, e.Reason
 	case bitchat.LinkChanged:        // e.Transport, e.Link, e.Up
+	case bitchat.ContactsChanged:    // save ExportContacts now
 
 	case bitchat.ChannelMessage:     // e.Channel, e.From, e.Nickname, e.Text, e.Verified
 	case bitchat.GroupJoined:        // e.Group.ID, e.Group.Name, e.Group.Members
@@ -357,8 +393,10 @@ bitchat.Config{
 	SessionMaxAge:         24 * time.Hour,     // then a fresh handshake
 	Courier:               false,              // store messages for offline peers
 	DisableCourier:        false,              // never send envelopes
+	RequireOfflineForwardSecrecy: false,       // true: offline messages only under ratcheting keys
 	Privacy:               false,              // rotating addresses
 	PrivacyEpoch:          15 * time.Minute,
+	PrivacyAnswerStrangers: false,             // true: anyone can open a session (reveals identity)
 	VoiceTTL:              3,                  // public voice hops
 	Capabilities:          0,                  // protocol.CapRelay for relays
 	Logger:                slog.Default(),

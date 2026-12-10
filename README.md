@@ -12,8 +12,11 @@ The crypto is the Go standard library (`crypto/mlkem`, `crypto/mldsa`, Go ≥ 1.
 plus `x/crypto/chacha20poly1305`. All of it is pure Go, with no cgo.
 The full wire spec is in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
+**Building an app?** [AGENTS.md](AGENTS.md): lifecycle, what to persist, settings, pitfalls
+(written for coding agents and people alike).
+
 **Start here:** [GUIDE.md](GUIDE.md) (Go) · [Android guide](platform/android/GUIDE.md) ·
-[iOS / macOS guide](platform/ios/GUIDE.md) · [examples/](examples) (16 runnable programs)
+[iOS / macOS guide](platform/ios/GUIDE.md) · [examples/](examples) (18 runnable programs)
 
 ## Features
 
