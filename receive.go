@@ -153,14 +153,26 @@ func (n *Node) handle(pkt *protocol.Packet, ingress linkKey, outerTTL uint8, fra
 			n.handleGroupFile(pkt, frame)
 		}
 	case protocol.TypeNoiseHandshake:
-		if n.isForMe(pkt) {
+		if n.sessionTrafficForMe(pkt) {
 			n.handleHandshake(pkt)
 		}
 	case protocol.TypeNoiseEncrypted:
-		if n.isForMe(pkt) {
+		if n.sessionTrafficForMe(pkt) {
 			n.handleEncrypted(pkt)
 		}
 	}
+}
+
+// sessionTrafficForMe reports whether to act on a handshake or encrypted
+// packet. A privacy-mode node ignores those addressed to its permanent ID:
+// contacts use its rotating address, and any reaction (a reply, a new
+// handshake) would come from that address and so reveal which one is ours
+// to whoever knows the permanent ID.
+func (n *Node) sessionTrafficForMe(pkt *protocol.Packet) bool {
+	if !n.isForMe(pkt) {
+		return false
+	}
+	return !(n.privacyStrict() && *pkt.Recipient == n.me)
 }
 
 func (n *Node) handleFragment(pkt *protocol.Packet, ingress linkKey, outerTTL uint8) {
@@ -264,8 +276,13 @@ func (n *Node) handleAnnounce(pkt *protocol.Packet, ingress linkKey, outerTTL ui
 		}
 	}
 	info := n.peerInfoLocked(p)
+	c := n.contacts[pkt.Sender]
+	pair := c != nil && c.pairing
 	n.mu.Unlock()
 
+	if pair {
+		go func() { _ = n.Connect(pkt.Sender) }() // the inviter is here: finish pairing
+	}
 	go n.courierFlush(pkt.Sender)
 	if introduce {
 		go func() {

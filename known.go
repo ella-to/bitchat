@@ -1,6 +1,7 @@
 package bitchat
 
 import (
+	"bytes"
 	"errors"
 	"time"
 
@@ -98,8 +99,15 @@ func (n *Node) PeerIdentity(id PeerID) (*identity.PublicIdentity, bool) {
 // change; a mismatch means someone found (or is trying to find) another
 // key pair with the same short ID.
 func (n *Node) keyConflictLocked(id PeerID, pub *identity.PublicIdentity) bool {
-	p := n.peers[id]
-	return p != nil && p.pub != nil && !p.pub.Equal(pub)
+	if p := n.peers[id]; p != nil && p.pub != nil && !p.pub.Equal(pub) {
+		return true
+	}
+	// An accepted invite promised a full fingerprint for this ID.
+	if c := n.contacts[id]; c != nil && len(c.fp) == identity.FingerprintSize {
+		fp := pub.Fingerprint()
+		return !bytes.Equal(c.fp, fp[:])
+	}
+	return false
 }
 
 // heldBackTypes are the signed broadcasts that wait for the sender's keys.

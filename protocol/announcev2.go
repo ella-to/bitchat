@@ -16,7 +16,10 @@ import (
 // and capabilities. A contact holding the pairwise secret recognises the
 // sender with
 //
-//	tag = HMAC-SHA256(secret, "bitchat-pq/v1/tag" || epoch || address)[0:8]
+//	tag = HMAC-SHA256(secret, "bitchat-pq/v1/tag" || epoch || address || timestamp)[0:8]
+//
+// The packet timestamp is part of the tag, so a recorded presence packet
+// cannot be re-sent later with a fresh timestamp.
 //
 // Payload: version u8 (1) || epoch u32 || caps u64 || tagCount u8 ||
 // tags (8 each) || neighborCount u8 || neighbours (8 each)
@@ -30,12 +33,14 @@ type AnnounceV2 struct {
 // AnnounceV2TagBlock is the tag padding granularity.
 const AnnounceV2TagBlock = 16
 
-// RecognitionTag computes the tag a contact holding secret expects.
-func RecognitionTag(secret []byte, epoch uint32, addr PeerID) [8]byte {
+// RecognitionTag computes the tag a contact holding secret expects in a
+// presence packet sent from addr with packet timestamp ts.
+func RecognitionTag(secret []byte, epoch uint32, addr PeerID, ts uint64) [8]byte {
 	m := hmac.New(sha256.New, secret)
 	m.Write([]byte("bitchat-pq/v1/tag"))
 	m.Write(binary.BigEndian.AppendUint32(nil, epoch))
 	m.Write(addr[:])
+	m.Write(binary.BigEndian.AppendUint64(nil, ts))
 	var t [8]byte
 	copy(t[:], m.Sum(nil))
 	return t

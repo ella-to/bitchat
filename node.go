@@ -141,6 +141,12 @@ type Config struct {
 	Privacy bool
 	// PrivacyEpoch is how often the address rotates (default 15 minutes).
 	PrivacyEpoch time.Duration
+	// PrivacyAnswerStrangers lets anyone open a session with a privacy-mode
+	// node. By default such a node only answers handshakes from contacts
+	// (and invites): the responder of a handshake identifies itself first,
+	// so answering strangers reveals who is behind the rotating address to
+	// anyone who asks. Leave it off unless reachability matters more.
+	PrivacyAnswerStrangers bool
 	// TTL is the hop limit of packets this node originates (default
 	// protocol.MaxTTL = 7; 1 reaches direct neighbours only). Change it at
 	// runtime with SetTTL.
@@ -257,7 +263,8 @@ type Node struct {
 	channels map[string]bool
 	bursts   map[burstKey]*burstState
 	contacts map[PeerID]*contact
-	privacy  *privacyState // nil unless Config.Privacy
+	invites  map[string]*invite // open invites, by secret
+	privacy  *privacyState      // nil unless Config.Privacy
 	started  bool
 	closed   bool
 	nextAnn  time.Time
@@ -344,6 +351,7 @@ func New(cfg Config) (*Node, error) {
 		channels:        map[string]bool{},
 		bursts:          map[burstKey]*burstState{},
 		contacts:        map[PeerID]*contact{},
+		invites:         map[string]*invite{},
 		routedAcks:      map[string]*routedSend{},
 		routeSuppressed: map[PeerID]time.Time{},
 		transports:      append([]transport.Transport(nil), cfg.Transports...),
@@ -628,6 +636,10 @@ func (n *Node) Connect(to PeerID) error {
 		return errors.New("bitchat: cannot connect to self")
 	}
 	n.mu.Lock()
+	if err := n.initiateErrLocked(to); err != nil {
+		n.mu.Unlock()
+		return err
+	}
 	outs := n.ensureSessionLocked(to)
 	n.mu.Unlock()
 	n.transmit(outs)

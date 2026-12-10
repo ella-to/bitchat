@@ -28,6 +28,7 @@ type session struct {
 	attempts int
 	lastResp time.Time // last time we answered a message-1 (rate limit)
 	lastRehs time.Time // last time we re-initiated because of decrypt failure
+	invite   string    // invite the running handshake was admitted with
 }
 
 type pendingPayload struct {
@@ -75,6 +76,10 @@ func (n *Node) sendEncrypted(to PeerID, t protocol.NoisePayloadType, data []byte
 	if n.closed {
 		n.mu.Unlock()
 		return errors.New("bitchat: node closed")
+	}
+	if err := n.initiateErrLocked(to); err != nil {
+		n.mu.Unlock()
+		return err
 	}
 	if n.shouldUseCourierLocked(to, t) {
 		outs, err := n.courierDepositLocked(to, t, data)
@@ -171,9 +176,21 @@ func (n *Node) ensureHandshakeLocked(to PeerID, s *session) []outFrame {
 }
 
 func (n *Node) startHandshakeLocked(to PeerID, s *session) []outFrame {
+	if err := n.initiateErrLocked(to); err != nil {
+		n.log.Debug("handshake not started", "peer", to, "err", err)
+		return nil
+	}
 	wire := n.addressOfLocked(to)
-	hs := noise.NewInitiator(n.id, prologue(n.curAddr(), wire))
-	msg, err := hs.WriteMessage(nil)
+	self := n.curAddr()
+	hs := noise.NewInitiator(n.id, prologue(self, wire))
+	ek, err := hs.EphemeralKey()
+	if err != nil {
+		n.log.Debug("handshake init failed", "err", err)
+		return nil
+	}
+	// If the peer gave us a recognition secret (it runs in privacy mode,
+	// or invited us), prove we are its contact: it answers nobody else.
+	msg, err := hs.WriteMessage(n.handshakeProofLocked(to, ek, self, wire))
 	if err != nil {
 		n.log.Debug("handshake init failed", "err", err)
 		return nil
@@ -210,7 +227,7 @@ func (n *Node) authenticateLocked(from PeerID, proven PeerID, initiator bool) (P
 	if id, ok := n.aliases[from]; ok {
 		return id, id == proven
 	}
-	if initiator && (p == nil || !p.anon) {
+	if initiator && (p == nil || !p.anon || n.privacyStrict()) {
 		return from, false
 	}
 	if p != nil {
@@ -275,18 +292,30 @@ func (n *Node) handleHandshake(pkt *protocol.Packet) {
 		if now.Sub(s.lastResp) < handshakeRespInterval {
 			break
 		}
-		s.lastResp = now
 		hs := noise.NewResponder(n.id, prologue(from, local))
-		if _, err := hs.ReadMessage(hm.Data); err != nil {
-			fail("read1", err)
+		payload, err := hs.ReadMessage(hm.Data)
+		if err != nil {
+			// Not fail(): junk must not cancel a handshake in progress.
+			n.log.Debug("handshake failed", "peer", from, "stage", "read1", "err", err)
 			break
 		}
+		invite := ""
+		if n.privacyStrict() {
+			// Our reply names us. Give it only to someone who proves to be
+			// a contact, bound to this handshake's ephemeral key.
+			var ok bool
+			if invite, ok = n.checkProofLocked(payload, hm.Data[:noise.EphemeralKeySize], from, local); !ok {
+				n.log.Debug("handshake from a non-contact ignored", "peer", from)
+				break
+			}
+		}
+		s.lastResp = now
 		out, err := hs.WriteMessage(nil)
 		if err != nil {
 			fail("write2", err)
 			break
 		}
-		s.hs, s.hsStart, s.hsAddr = hs, now, from
+		s.hs, s.hsStart, s.hsAddr, s.invite = hs, now, from, invite
 		outs = n.handshakeFramesLocked(key, from, 2, out, true)
 
 	case 2:
@@ -357,6 +386,10 @@ func (n *Node) establishLocked(id PeerID, s *session, outs []outFrame) (*Session
 	}
 	sess.SetRekeyPolicy(n.cfg.RekeyInterval, n.cfg.RekeyMessages)
 	s.sess, s.hs, s.attempts = sess, nil, 0
+	if s.invite != "" {
+		delete(n.invites, s.invite) // invites are single use
+		s.invite = ""
+	}
 
 	p := n.peers[id]
 	if p == nil {
@@ -500,7 +533,7 @@ func (n *Node) handleNoisePayload(from PeerID, t protocol.NoisePayloadType, data
 		if err != nil {
 			return
 		}
-		n.ackDelivered(from, m.ID)
+		n.ackDelivered(from, m.ID, viaCourier)
 		if !n.firstDelivery(from, m.ID) {
 			return
 		}
@@ -515,7 +548,7 @@ func (n *Node) handleNoisePayload(from PeerID, t protocol.NoisePayloadType, data
 		if err != nil {
 			return
 		}
-		n.ackDelivered(from, f.ID)
+		n.ackDelivered(from, f.ID, viaCourier)
 		if !n.firstDelivery(from, f.ID) {
 			return
 		}
@@ -529,7 +562,13 @@ func (n *Node) handleNoisePayload(from PeerID, t protocol.NoisePayloadType, data
 
 // ackDelivered sends a delivery receipt: over the session when the sender
 // is reachable, otherwise sealed to couriers if we know its keys.
-func (n *Node) ackDelivered(to PeerID, id string) {
+func (n *Node) ackDelivered(to PeerID, id string, viaCourier bool) {
+	if viaCourier && n.privacyStrict() {
+		// Envelopes reach us by our permanent ID. Answering one from the
+		// rotating address would tell its sender (anyone who has our public
+		// keys can send one) where we are.
+		return
+	}
 	n.mu.Lock()
 	p := n.peers[to]
 	online := p != nil && p.online
