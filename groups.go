@@ -45,6 +45,17 @@ type group struct {
 	key       []byte
 	prevKey   []byte
 	prevEpoch uint32
+	// prevUntil is when the previous epoch's key stops being accepted.
+	// Removed members still hold that key, so it only stays valid long
+	// enough for messages sent before the rotation to arrive.
+	prevUntil time.Time
+}
+
+// retireKeyLocked makes the current key the previous one, valid for as
+// long as a message sent under it can still be delivered.
+func (n *Node) retireKeyLocked(g *group) {
+	g.prevKey, g.prevEpoch = g.key, g.state.Epoch
+	g.prevUntil = time.Now().Add(n.cfg.SyncWindow + n.cfg.MaxClockSkew)
 }
 
 func (n *Node) groupInfoLocked(g *group) GroupInfo {
@@ -128,7 +139,7 @@ func (n *Node) changeGroup(id GroupID, change func(*protocol.GroupState) (remove
 	st.Epoch++
 	key := make([]byte, chacha20poly1305.KeySize)
 	rand.Read(key)
-	g.prevKey, g.prevEpoch = g.key, g.state.Epoch
+	n.retireKeyLocked(g)
 	g.state, g.key = st, key
 	info := n.groupInfoLocked(g)
 	n.mu.Unlock()
@@ -297,7 +308,7 @@ func (n *Node) handleGroupKey(from PeerID, t protocol.NoisePayloadType, data []b
 		g = &group{}
 		n.groups[st.ID] = g
 	} else {
-		g.prevKey, g.prevEpoch = g.key, g.state.Epoch
+		n.retireKeyLocked(g)
 	}
 	g.state, g.key = *st, m.Key
 	info := n.groupInfoLocked(g)
@@ -363,10 +374,14 @@ func (n *Node) openGroup(pkt *protocol.Packet, frame []byte) (gid GroupID, from 
 	var key []byte
 	var members []PeerID
 	if g != nil {
-		switch gc.Epoch {
-		case g.state.Epoch:
+		if g.prevKey != nil && time.Now().After(g.prevUntil) {
+			clear(g.prevKey)
+			g.prevKey = nil
+		}
+		switch {
+		case gc.Epoch == g.state.Epoch:
 			key = g.key
-		case g.prevEpoch:
+		case gc.Epoch == g.prevEpoch && g.prevKey != nil:
 			key = g.prevKey
 		}
 		members = g.state.Members
@@ -399,6 +414,7 @@ type groupExport struct {
 	Key       []byte              `json:"key"`
 	PrevKey   []byte              `json:"prevKey,omitempty"`
 	PrevEpoch uint32              `json:"prevEpoch,omitempty"`
+	PrevUntil time.Time           `json:"prevUntil,omitempty"`
 }
 
 // ExportGroups serialises group rosters and keys (secret: store it
@@ -408,7 +424,7 @@ func (n *Node) ExportGroups() ([]byte, error) {
 	defer n.mu.Unlock()
 	var out []groupExport
 	for _, g := range n.groups {
-		out = append(out, groupExport{State: g.state, Key: g.key, PrevKey: g.prevKey, PrevEpoch: g.prevEpoch})
+		out = append(out, groupExport{State: g.state, Key: g.key, PrevKey: g.prevKey, PrevEpoch: g.prevEpoch, PrevUntil: g.prevUntil})
 	}
 	return json.Marshal(out)
 }
@@ -425,7 +441,7 @@ func (n *Node) ImportGroups(b []byte) error {
 		if len(e.Key) != chacha20poly1305.KeySize {
 			return errors.New("bitchat: invalid group key")
 		}
-		n.groups[e.State.ID] = &group{state: e.State, key: e.Key, prevKey: e.PrevKey, prevEpoch: e.PrevEpoch}
+		n.groups[e.State.ID] = &group{state: e.State, key: e.Key, prevKey: e.PrevKey, prevEpoch: e.PrevEpoch, prevUntil: e.PrevUntil}
 	}
 	return nil
 }
