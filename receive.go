@@ -379,11 +379,20 @@ func (n *Node) handleLeave(pkt *protocol.Packet) {
 	n.mu.Lock()
 	p := n.peers[n.resolveLocked(pkt.Sender)]
 	var pub *identity.PublicIdentity
+	var annTS uint64
 	if p != nil {
-		pub = p.pub
+		pub, annTS = p.pub, p.annTS
 	}
 	n.mu.Unlock()
 	if pub == nil || pub.VerifyPacket(pkt) != nil {
+		return
+	}
+	// A leave is only news while it is fresh and newer than the peer's
+	// last announce. Otherwise it is an old one being replayed (the
+	// signature stays valid forever) to log the peer out and drop its
+	// session after it came back.
+	if pkt.Timestamp < annTS || time.Since(time.UnixMilli(int64(pkt.Timestamp))) > n.cfg.PeerTimeout {
+		n.reject(pkt.Type, pkt.Sender, "stale leave")
 		return
 	}
 	n.mu.Lock()

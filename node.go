@@ -468,6 +468,9 @@ func (n *Node) Close() error {
 	started := n.started
 	n.mu.Unlock()
 
+	// From here on we must not announce again: receivers ignore a leave
+	// that is older than the sender's latest announce (replay protection).
+	n.leaving.Store(true)
 	if started && hadLinks && !n.privacyEnabled() {
 		if pkt, err := n.newSigned(protocol.TypeLeave, nil, nil); err == nil {
 			n.sendOwn(pkt)
@@ -783,6 +786,9 @@ func (n *Node) buildAnnounce() (*protocol.Packet, error) {
 // announce sends our presence on one link (or all when only is nil): a
 // signed announce, or identity-free AnnounceV2 in privacy mode.
 func (n *Node) announce(only *linkKey) error {
+	if n.leaving.Load() {
+		return nil // we said goodbye; a later announce would undo it
+	}
 	build := n.buildAnnounce
 	if n.privacyEnabled() {
 		build = n.buildAnnounceV2
