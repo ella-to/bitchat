@@ -198,6 +198,8 @@ const (
 	NoiseGroupUpdate    NoisePayloadType = 0x07 // group key rotation / roster change
 	NoiseVoiceFrame     NoisePayloadType = 0x08 // private push-to-talk burst packet
 	NoiseRecognition    NoisePayloadType = 0x30 // privacy-mode contact pairing
+	NoiseOfflineKey     NoisePayloadType = 0x31 // key to reach the sender with while it is offline
+	NoiseOfflineKeyAck  NoisePayloadType = 0x32 // generation [8] of the offline key received
 	NoisePrivateFile    NoisePayloadType = 0x20 // File TLV
 	NoiseAppData        NoisePayloadType = 0x7F // opaque application bytes
 )

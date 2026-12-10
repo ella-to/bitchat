@@ -21,6 +21,7 @@ const (
 const (
 	CourierDeposit  = 0x01 // sender -> recipient (signed by sender, stored by couriers)
 	CourierDelivery = 0x02 // courier -> recipient, wrapping a deposit frame
+	CourierSealed   = 0x03 // sender -> recipient under a forward-secret offline key
 )
 
 // CourierEnvelope is a message sealed to the recipient's static ML-KEM key
@@ -83,4 +84,92 @@ func DecodeCourierEnvelope(b []byte) (*CourierEnvelope, error) {
 // EncodeCourierDelivery wraps a complete deposit frame for delivery.
 func EncodeCourierDelivery(depositFrame []byte) []byte {
 	return append([]byte{CourierDelivery}, depositFrame...)
+}
+
+// SealedEnvelope is an offline message encrypted under an offline key the
+// recipient handed the sender during a live session (NoiseOfflineKey). The
+// key ratchets forward every hour and old steps are erased, so a message
+// can no longer be decrypted once it is older than the recipient's
+// retention window, whatever keys are stolen later (forward secrecy).
+//
+// Nothing public-key is needed: the offline key authenticates the sender,
+// so there are no sender keys and no signature, and the enclosing packet is
+// unsigned.
+//
+//	0x03 || id [16] || expiry u64 (ms) || generation [8] || epoch u32 ||
+//	nonce [24] || XChaCha20-Poly1305 ciphertext
+type SealedEnvelope struct {
+	ID         [16]byte
+	Expiry     uint64
+	Generation [8]byte // which offline key (public identifier)
+	Epoch      uint32  // hours since the Unix epoch: which ratchet step
+	Nonce      [24]byte
+	Ciphertext []byte
+}
+
+const sealedHeader = 1 + 16 + 8 + 8 + 4
+
+// Header returns the authenticated header bytes (everything before the
+// nonce).
+func (e *SealedEnvelope) Header() []byte {
+	b := make([]byte, 0, sealedHeader)
+	b = append(b, CourierSealed)
+	b = append(b, e.ID[:]...)
+	b = binary.BigEndian.AppendUint64(b, e.Expiry)
+	b = append(b, e.Generation[:]...)
+	return binary.BigEndian.AppendUint32(b, e.Epoch)
+}
+
+// Encode encodes a sealed deposit payload.
+func (e *SealedEnvelope) Encode() []byte {
+	b := e.Header()
+	b = append(b, e.Nonce[:]...)
+	return append(b, e.Ciphertext...)
+}
+
+// DecodeSealedEnvelope parses a sealed deposit payload.
+func DecodeSealedEnvelope(b []byte) (*SealedEnvelope, error) {
+	if len(b) < sealedHeader+24+16 || b[0] != CourierSealed {
+		return nil, ErrMalformed
+	}
+	e := &SealedEnvelope{Expiry: binary.BigEndian.Uint64(b[17:]), Epoch: binary.BigEndian.Uint32(b[33:])}
+	copy(e.ID[:], b[1:17])
+	copy(e.Generation[:], b[25:33])
+	copy(e.Nonce[:], b[sealedHeader:])
+	e.Ciphertext = append([]byte(nil), b[sealedHeader+24:]...)
+	return e, nil
+}
+
+// OfflineKey is the NoiseOfflineKey payload: the offline key its sender
+// wants to be reached with while it is away, as the chain key at a given
+// hour (so it can be sent again later, after the chain moved on).
+//
+//	generation [8] || epoch u32 || chainKey [32]
+//
+// The receiver answers with NoiseOfflineKeyAck carrying the generation; the
+// key is re-sent until that arrives.
+type OfflineKey struct {
+	Generation [8]byte
+	Epoch      uint32
+	Key        []byte
+}
+
+// Encode encodes the payload.
+func (k *OfflineKey) Encode() ([]byte, error) {
+	if len(k.Key) != 32 {
+		return nil, ErrMalformed
+	}
+	b := append([]byte(nil), k.Generation[:]...)
+	b = binary.BigEndian.AppendUint32(b, k.Epoch)
+	return append(b, k.Key...), nil
+}
+
+// DecodeOfflineKey parses the payload.
+func DecodeOfflineKey(b []byte) (*OfflineKey, error) {
+	if len(b) != 44 {
+		return nil, ErrMalformed
+	}
+	k := &OfflineKey{Epoch: binary.BigEndian.Uint32(b[8:]), Key: append([]byte(nil), b[12:]...)}
+	copy(k.Generation[:], b[:8])
+	return k, nil
 }
