@@ -2,6 +2,7 @@ package bitchat
 
 import (
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -234,30 +235,30 @@ func (n *Node) sendGroupSealed(id GroupID, t protocol.MessageType, pt []byte) er
 	n.mu.Unlock()
 	gc := protocol.GroupCiphertext{Group: id, Epoch: epoch}
 	rand.Read(gc.Nonce[:])
+	ts := nowMillis()
 	aead, _ := chacha20poly1305.NewX(key)
-	gc.Ciphertext = aead.Seal(nil, gc.Nonce[:], pt, groupADFor(t, id, epoch, n.curAddr()))
-	pkt, err := n.newPacket(t, nil, gc.Encode(), !n.cfg.DisableMessageSigning)
+	gc.Ciphertext = aead.Seal(nil, gc.Nonce[:], pt, groupADFor(t, id, epoch, n.curAddr(), ts))
+	pkt, err := n.newPacketAt(t, nil, gc.Encode(), !n.cfg.DisableMessageSigning, ts)
 	if err != nil {
 		return err
 	}
 	return n.sendOwn(pkt)
 }
 
-// groupADFor domain-separates group messages and group files, so one can
-// never be replayed as the other.
-func groupADFor(t protocol.MessageType, id GroupID, epoch uint32, sender PeerID) []byte {
+// groupADFor is the associated data of a group ciphertext. It
+// domain-separates group messages from group files (one can never be
+// replayed as the other) and binds the group, key epoch, sender address and
+// packet timestamp, so nobody without the key can re-send an old message as
+// a new one or under another sender's name.
+func groupADFor(t protocol.MessageType, id GroupID, epoch uint32, sender PeerID, ts uint64) []byte {
+	label := "bitchat-pq/v1/group"
 	if t == protocol.TypeGroupFile {
-		ad := append([]byte("bitchat-pq/v1/group-file"), id[:]...)
-		ad = append(ad, byte(epoch>>24), byte(epoch>>16), byte(epoch>>8), byte(epoch))
-		return append(ad, sender[:]...)
+		label = "bitchat-pq/v1/group-file"
 	}
-	return groupAD(id, epoch, sender)
-}
-
-func groupAD(id GroupID, epoch uint32, sender PeerID) []byte {
-	ad := append([]byte("bitchat-pq/v1/group"), id[:]...)
-	ad = append(ad, byte(epoch>>24), byte(epoch>>16), byte(epoch>>8), byte(epoch))
-	return append(ad, sender[:]...)
+	ad := append([]byte(label), id[:]...)
+	ad = binary.BigEndian.AppendUint32(ad, epoch)
+	ad = append(ad, sender[:]...)
+	return binary.BigEndian.AppendUint64(ad, ts)
 }
 
 // handleGroupKey processes an invite or update from a group creator.
@@ -373,7 +374,7 @@ func (n *Node) openGroup(pkt *protocol.Packet, frame []byte) (gid GroupID, from 
 		return
 	}
 	aead, _ := chacha20poly1305.NewX(key)
-	out, err := aead.Open(nil, gc.Nonce[:], gc.Ciphertext, groupADFor(pkt.Type, gc.Group, gc.Epoch, pkt.Sender))
+	out, err := aead.Open(nil, gc.Nonce[:], gc.Ciphertext, groupADFor(pkt.Type, gc.Group, gc.Epoch, pkt.Sender, pkt.Timestamp))
 	if err != nil {
 		return
 	}

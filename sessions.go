@@ -2,6 +2,7 @@ package bitchat
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"time"
 
@@ -44,12 +45,15 @@ func prologue(initiator, responder PeerID) []byte {
 	return append(p, responder[:]...)
 }
 
-// associatedData binds the sender and recipient addresses to every
-// transport message.
-func associatedData(from, to PeerID) []byte {
-	ad := make([]byte, 0, 2*protocol.PeerIDSize)
+// associatedData binds the sender and recipient addresses and the packet
+// timestamp to every transport message. The packet header itself is not
+// encrypted, so without this a relay could redirect a ciphertext or change
+// the time the application shows for a message.
+func associatedData(from, to PeerID, ts uint64) []byte {
+	ad := make([]byte, 0, 2*protocol.PeerIDSize+8)
 	ad = append(ad, from[:]...)
-	return append(ad, to[:]...)
+	ad = append(ad, to[:]...)
+	return binary.BigEndian.AppendUint64(ad, ts)
 }
 
 func (n *Node) sessionLocked(id PeerID) *session {
@@ -101,11 +105,12 @@ func (n *Node) sendEncrypted(to PeerID, t protocol.NoisePayloadType, data []byte
 
 func (n *Node) encryptedFramesLocked(to PeerID, sess *noise.Session, t protocol.NoisePayloadType, data []byte, msgID string) ([]outFrame, error) {
 	wire := n.addressOfLocked(to)
-	ct, err := sess.Encrypt(associatedData(n.curAddr(), wire), protocol.EncodeNoisePayload(t, data))
+	ts := nowMillis()
+	ct, err := sess.Encrypt(associatedData(n.curAddr(), wire, ts), protocol.EncodeNoisePayload(t, data))
 	if err != nil {
 		return nil, err
 	}
-	pkt, err := n.newPacket(protocol.TypeNoiseEncrypted, &wire, ct, false)
+	pkt, err := n.newPacketAt(protocol.TypeNoiseEncrypted, &wire, ct, false, ts)
 	if err != nil {
 		return nil, err
 	}
@@ -454,7 +459,7 @@ func (n *Node) handleEncrypted(pkt *protocol.Packet) {
 	}
 	n.mu.Unlock()
 
-	pt, err := sess.Decrypt(associatedData(pkt.Sender, *pkt.Recipient), pkt.Payload)
+	pt, err := sess.Decrypt(associatedData(pkt.Sender, *pkt.Recipient, pkt.Timestamp), pkt.Payload)
 	if err != nil {
 		if !errors.Is(err, noise.ErrReplay) {
 			n.mu.Lock()

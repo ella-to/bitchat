@@ -633,10 +633,16 @@ func newMessageID() string {
 func nowMillis() uint64 { return uint64(time.Now().UnixMilli()) }
 
 func (n *Node) newPacket(t protocol.MessageType, to *PeerID, payload []byte, sign bool) (*protocol.Packet, error) {
+	return n.newPacketAt(t, to, payload, sign, nowMillis())
+}
+
+// newPacketAt is newPacket with a timestamp chosen by the caller, for
+// payloads that were encrypted with the timestamp as associated data.
+func (n *Node) newPacketAt(t protocol.MessageType, to *PeerID, payload []byte, sign bool, ts uint64) (*protocol.Packet, error) {
 	pkt := &protocol.Packet{
 		Type:      t,
 		TTL:       n.TTL(),
-		Timestamp: nowMillis(),
+		Timestamp: ts,
 		Sender:    n.curAddr(),
 		Recipient: to,
 		Payload:   payload,
