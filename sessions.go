@@ -180,20 +180,35 @@ func (n *Node) startHandshakeLocked(to PeerID, s *session) []outFrame {
 }
 
 // authenticateLocked checks that the identity proven in a handshake may
-// speak for wire address from, binding the address to the identity if it
-// was unknown (privacy-mode peers). It returns the identity key the session
-// must live under.
-func (n *Node) authenticateLocked(from PeerID, proven PeerID) (PeerID, bool) {
+// speak for wire address from. It returns the identity key the session must
+// live under.
+//
+// A peer ID is the hash of the peer's keys, so an address that is an
+// identity can only be answered by that identity. The one exception is a
+// rotating privacy-mode address, which is bound to whichever identity
+// proves itself there:
+//
+//   - as responder, an address we know nothing about may be such an
+//     address (we may simply not have seen its presence packet yet);
+//   - as initiator we chose the address ourselves, so it must be one we saw
+//     announced anonymously. Anything else is an identity ID the caller asked
+//     for, and a different identity answering it is an impostor who would
+//     otherwise receive the messages queued for that peer.
+func (n *Node) authenticateLocked(from PeerID, proven PeerID, initiator bool) (PeerID, bool) {
 	if from == proven {
 		return proven, true
+	}
+	p := n.peers[from]
+	if p != nil && p.pub != nil {
+		return from, false // a known identity lives at this address
 	}
 	if id, ok := n.aliases[from]; ok {
 		return id, id == proven
 	}
-	if p := n.peers[from]; p != nil && p.pub != nil {
-		return from, false // a known stable identity lives at this address
+	if initiator && (p == nil || !p.anon) {
+		return from, false
 	}
-	if p := n.peers[from]; p != nil {
+	if p != nil {
 		delete(n.peers, from) // anonymous entry: we now know who it is
 	}
 	n.bindAliasLocked(from, proven)
@@ -219,13 +234,13 @@ func (n *Node) handleHandshake(pkt *protocol.Packet) {
 		s.hs = nil
 	}
 	// rebind moves the session to the authenticated identity.
-	rebind := func(remote *identity.PublicIdentity) bool {
+	rebind := func(remote *identity.PublicIdentity, initiator bool) bool {
 		proven := remote.PeerID()
 		if n.keyConflictLocked(proven, remote) {
-			fail("identity", errors.New("handshake identity differs from the pinned peer's"))
+			fail("identity", errors.New("handshake identity differs from the keys known for this peer"))
 			return false
 		}
-		id, ok := n.authenticateLocked(from, proven)
+		id, ok := n.authenticateLocked(from, proven, initiator)
 		if !ok {
 			fail("identity", errors.New("handshake identity does not match address"))
 			return false
@@ -278,7 +293,7 @@ func (n *Node) handleHandshake(pkt *protocol.Packet) {
 			fail("read2", err)
 			break
 		}
-		if !rebind(hs.RemoteIdentity()) {
+		if !rebind(hs.RemoteIdentity(), true) {
 			break
 		}
 		out, err := hs.WriteMessage(nil)
@@ -297,7 +312,7 @@ func (n *Node) handleHandshake(pkt *protocol.Packet) {
 			fail("read3", err)
 			break
 		}
-		if !rebind(hs.RemoteIdentity()) {
+		if !rebind(hs.RemoteIdentity(), false) {
 			break
 		}
 		out, err := hs.WriteMessage(nil)
@@ -349,6 +364,8 @@ func (n *Node) establishLocked(id PeerID, s *session, outs []outFrame) (*Session
 	if p.pub == nil {
 		p.pub = sess.Remote()
 	}
+	p.anon = false
+	delete(n.aliases, id) // id is a proven identity: it can never be someone's alias
 	p.lastSeen = time.Now()
 	if !s.hsAddr.IsZero() && s.hsAddr != id {
 		p.addr = s.hsAddr // privacy-mode peer: keep talking to its address

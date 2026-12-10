@@ -303,7 +303,11 @@ type peer struct {
 	caps      uint64
 	neighbors []PeerID // from the peer's last announce (topology)
 	annTS     uint64   // timestamp of the newest announce seen
-	pinned    bool     // added with AddPeer: never forgotten, keys fixed
+	pinned    bool     // added with AddPeer: never forgotten
+	// anon marks a privacy-mode presence we could not recognise: id is its
+	// current ephemeral address and whoever proves an identity there in a
+	// handshake is accepted. Never set on an identity (pub != nil).
+	anon bool
 }
 
 // New creates a node. Call Start to begin operating.

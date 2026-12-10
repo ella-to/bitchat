@@ -43,8 +43,13 @@ func (n *Node) isForMe(pkt *protocol.Packet) bool {
 	return pkt.Recipient != nil && n.isOwnAddr(*pkt.Recipient)
 }
 
-// resolveLocked maps a wire address to a stable identity ID.
+// resolveLocked maps a wire address to a stable identity ID. An address
+// that is itself a known identity (we hold its keys, and the ID is their
+// hash) always resolves to itself: no alias can redirect it.
 func (n *Node) resolveLocked(a PeerID) PeerID {
+	if p := n.peers[a]; p != nil && p.pub != nil {
+		return a
+	}
 	if id, ok := n.aliases[a]; ok {
 		return id
 	}
@@ -63,6 +68,9 @@ func (n *Node) addressOfLocked(id PeerID) PeerID {
 func (n *Node) bindAliasLocked(a, id PeerID) {
 	if a == id {
 		return
+	}
+	if p := n.peers[a]; p != nil && p.pub != nil {
+		return // a is an identity, never an alias
 	}
 	n.aliases[a] = id
 	if p := n.peers[id]; p != nil {

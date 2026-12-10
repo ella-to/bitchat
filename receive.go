@@ -240,6 +240,8 @@ func (n *Node) handleAnnounce(pkt *protocol.Packet, ingress linkKey, outerTTL ui
 	p.annTS = pkt.Timestamp
 	p.nickname = a.Nickname
 	p.pub = pub
+	p.anon = false
+	delete(n.aliases, pkt.Sender) // a proven identity is never an alias
 	p.neighbors = a.Neighbors
 	p.caps = a.Capabilities
 	if !fresh {

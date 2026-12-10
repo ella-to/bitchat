@@ -228,6 +228,7 @@ func (n *Node) handleAnnounceV2(pkt *protocol.Packet, ingress linkKey, outerTTL 
 			}
 		} else {
 			p.nickname = "anon-" + addr.String()[:6]
+			p.anon = true
 		}
 	}
 	if match != nil {

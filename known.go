@@ -59,7 +59,8 @@ func (n *Node) AddPeer(pub *identity.PublicIdentity, nickname string) (PeerID, e
 		p = &peer{id: id}
 		n.peers[id] = p
 	}
-	p.pub, p.pinned = pub, true
+	p.pub, p.pinned, p.anon = pub, true, false
+	delete(n.aliases, id)
 	if p.nickname == "" {
 		p.nickname = nickname
 	}
