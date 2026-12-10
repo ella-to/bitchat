@@ -180,30 +180,149 @@ func TestOfflineKeysSurviveRestart(t *testing.T) {
 	frame := mustFrame(t, recorded)
 
 	restart := func(restore bool) *testNode {
-		id, _ := identity.FromSeed(bob.Identity().Seed())
-		raw := newRawLink()
-		n, err := New(Config{Identity: id, Nickname: "bob", Transports: []transport.Transport{raw}})
-		if err != nil {
-			t.Fatal(err)
-		}
+		var contacts []byte
 		if restore {
-			if err := n.ImportContacts(saved); err != nil {
-				t.Fatal(err)
-			}
+			contacts = saved
 		}
-		tn := &testNode{Node: n, name: "bob2", evs: make(chan Event, 100)}
-		go func() {
-			for ev := range n.Events() {
-				tn.evs <- ev
-			}
-		}()
-		n.Start()
-		t.Cleanup(func() { n.Close() })
-		raw.inject(frame)
-		return tn
+		return reboot(t, bob, contacts, frame)
 	}
 	waitFor(t, restart(true), 5*time.Second, func(m PrivateMessage) bool { return m.Text == "read me after the restart" && m.ViaCourier })
 	noEvent[PrivateMessage](t, restart(false), 500*time.Millisecond) // state lost: unreadable, by design
+}
+
+// reboot starts a fresh node with orig's identity, restores contacts (if
+// any) and hands it a frame, as if a courier delivered it after a restart.
+func reboot(t *testing.T, orig *testNode, contacts, frame []byte) *testNode {
+	t.Helper()
+	id, _ := identity.FromSeed(orig.Identity().Seed())
+	raw := newRawLink()
+	n, err := New(Config{Identity: id, Nickname: orig.name, Transports: []transport.Transport{raw}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if contacts != nil {
+		if err := n.ImportContacts(contacts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tn := &testNode{Node: n, name: orig.name + "2", evs: make(chan Event, 100)}
+	go func() {
+		for ev := range n.Events() {
+			tn.evs <- ev
+		}
+	}()
+	n.Start()
+	t.Cleanup(func() { n.Close() })
+	raw.inject(frame)
+	return tn
+}
+
+// An app that saves ExportContacts only when it sees ContactsChanged (what
+// the guides tell it to do) must end up with the keys it needs after a
+// restart.
+func TestContactsChangedIsEnoughToSave(t *testing.T) {
+	alice, courier, bob, net := offlineTrio(t)
+
+	// saveOnEvents plays the app: export at every ContactsChanged.
+	saveOnEvents := func(tn *testNode) (saved []byte, seen int) {
+		handle := func(ev Event) {
+			if _, ok := ev.(ContactsChanged); ok {
+				b, err := tn.ExportContacts()
+				if err != nil {
+					t.Fatal(err)
+				}
+				saved, seen = b, seen+1
+			}
+		}
+		for _, ev := range tn.backlog {
+			handle(ev)
+		}
+		tn.backlog = nil
+		for {
+			select {
+			case ev := <-tn.evs:
+				handle(ev)
+			case <-time.After(300 * time.Millisecond):
+				return
+			}
+		}
+	}
+	saved, seen := saveOnEvents(bob)
+	if seen == 0 {
+		t.Fatal("bob exchanged offline keys but never got ContactsChanged")
+	}
+	if _, n := saveOnEvents(alice); n == 0 {
+		t.Fatal("alice exchanged offline keys but never got ContactsChanged")
+	}
+
+	recorded, _ := sendOffline(t, alice, courier, bob, net, "saved just in time")
+	waitFor(t, reboot(t, bob, saved, mustFrame(t, recorded)), 5*time.Second,
+		func(m PrivateMessage) bool { return m.Text == "saved just in time" && m.ViaCourier })
+}
+
+// Each place that changes what ExportContacts returns announces it.
+func TestContactsChangedEmitted(t *testing.T) {
+	quiet := func(tn *testNode) {
+		tn.backlog = nil
+		for {
+			select {
+			case <-tn.evs:
+			case <-time.After(200 * time.Millisecond):
+				return
+			}
+		}
+	}
+	expect := func(tn *testNode, what string) {
+		t.Helper()
+		select {
+		case ev := <-tn.evs:
+			if _, ok := ev.(ContactsChanged); ok {
+				return
+			}
+			t.Fatalf("%s: got %T, want ContactsChanged", what, ev)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s: no ContactsChanged", what)
+		}
+	}
+
+	alice, _, bob, _ := offlineTrio(t)
+	quiet(bob)
+
+	// A new offline key is issued (what a re-key does).
+	bob.mu.Lock()
+	bob.issueOfflineKeyLocked(alice.ID(), bob.contacts[alice.ID()], bob.sessions[alice.ID()].sess)
+	bob.mu.Unlock()
+	expect(bob, "issuing an offline key")
+
+	// A peer's offline key arrives.
+	quiet(bob)
+	k := protocol.OfflineKey{Epoch: offlineEpochOf(time.Now()), Key: make([]byte, 32)}
+	k.Generation[0] = 0xEE
+	enc, err := k.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bob.handleOfflineKey(alice.ID(), enc)
+	expect(bob, "receiving an offline key")
+
+	// Contacts added by hand.
+	solo, _ := soloNode(t, "solo")
+	quiet(solo)
+	other, _ := identity.Generate()
+	if _, err := solo.PinFingerprint(other.Public().FingerprintHex()); err != nil {
+		t.Fatal(err)
+	}
+	expect(solo, "PinFingerprint")
+
+	inv, err := alice.CreateInvite(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	quiet(solo)
+	if _, err := solo.AcceptInvite(inv); err != nil {
+		t.Fatal(err)
+	}
+	expect(solo, "AcceptInvite")
 }
 
 func TestSealedEnvelopeTamperingAndUnknownKey(t *testing.T) {

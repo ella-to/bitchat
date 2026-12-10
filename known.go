@@ -100,6 +100,7 @@ func (n *Node) PinFingerprint(fingerprint string) (PeerID, error) {
 		}
 	}
 	n.contactLocked(id).fp = fp
+	n.events.push(ContactsChanged{})
 	return id, nil
 }
 

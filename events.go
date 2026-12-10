@@ -165,6 +165,15 @@ type VoiceEnd struct {
 	Packets  int
 }
 
+// ContactsChanged is emitted when the state saved by ExportContacts
+// changed: an offline key was issued or received, a recognition secret
+// arrived, an invite was accepted or used, a fingerprint was pinned. Save
+// ExportContacts when you see it. A key that exists only in memory is lost
+// if the app is killed, and offline messages sent under it then cannot be
+// read.
+type ContactsChanged struct{}
+
+func (ContactsChanged) isEvent()    {}
 func (VoiceFrame) isEvent()         {}
 func (VoiceEnd) isEvent()           {}
 func (ChannelMessage) isEvent()     {}

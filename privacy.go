@@ -202,6 +202,7 @@ func (n *Node) AcceptInvite(b []byte) (PeerID, error) {
 	c.in, c.fp, c.pairing = inv.Secret, inv.Fingerprint[:], true
 	online := p != nil && p.online
 	n.mu.Unlock()
+	n.events.push(ContactsChanged{})
 	if online {
 		return id, n.Connect(id)
 	}
@@ -286,6 +287,7 @@ func (n *Node) onSessionLocked(id PeerID, sess *noise.Session, initiator bool) [
 	if p := n.peers[id]; p != nil && p.nickname != "" {
 		c.nickname = p.nickname
 	}
+	n.events.push(ContactsChanged{}) // a new contact, or its keys or pairing state
 	if !initiator {
 		c.keysPending = true
 		return nil
@@ -304,6 +306,7 @@ func (n *Node) handleRecognition(from PeerID, data []byte) {
 	if r.Nickname != "" {
 		c.nickname = r.Nickname
 	}
+	n.events.push(ContactsChanged{})
 	var info *PeerInfo
 	if p := n.peers[from]; p != nil && r.Nickname != "" && p.nickname != r.Nickname {
 		p.nickname = r.Nickname

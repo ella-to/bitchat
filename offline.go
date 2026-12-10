@@ -138,6 +138,7 @@ func (n *Node) issueOfflineKeyLocked(id PeerID, c *contact, sess *noise.Session)
 		c.offRecv = c.offRecv[:maxOfflineRecv]
 	}
 	c.offAcked = false
+	n.events.push(ContactsChanged{})
 	return n.offlineKeyFramesLocked(id, c, sess)
 }
 
@@ -216,6 +217,7 @@ func (n *Node) handleOfflineKey(from PeerID, data []byte) {
 		}
 		c.offSend = &offChain{gen: k.Generation, epoch: k.Epoch, key: k.Key}
 		c.offSend.advance(now) // we only ever keep the current hour
+		n.events.push(ContactsChanged{})
 	}
 	n.mu.Unlock()
 	_ = n.sendEncrypted(from, protocol.NoiseOfflineKeyAck, k.Generation[:], "")
