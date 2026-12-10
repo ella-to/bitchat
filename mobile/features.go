@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"time"
 
 	"ella.to/bitchat"
 )
@@ -131,6 +132,20 @@ func (m *Node) GroupsJSON() string {
 // ExportGroups / ImportGroups persist groups (secret material: encrypt at rest).
 func (m *Node) ExportGroups() ([]byte, error) { return m.n.ExportGroups() }
 func (m *Node) ImportGroups(b []byte) error   { return m.n.ImportGroups(b) }
+
+// CreateInvite returns a one-time invite (65 bytes, fits a QR code) that
+// lets someone become a contact of this node; ttlSeconds 0 = 24 hours. It
+// is how two privacy-mode nodes pair: neither answers strangers.
+func (m *Node) CreateInvite(ttlSeconds int) ([]byte, error) {
+	return m.n.CreateInvite(time.Duration(ttlSeconds) * time.Second)
+}
+
+// AcceptInvite registers an invite received out of band and returns the
+// inviter's peer ID. The session opens by itself when the inviter is nearby.
+func (m *Node) AcceptInvite(invite []byte) (string, error) {
+	id, err := m.n.AcceptInvite(invite)
+	return id.String(), err
+}
 
 // ExportContacts / ImportContacts persist privacy-mode contacts.
 func (m *Node) ExportContacts() ([]byte, error) { return m.n.ExportContacts() }

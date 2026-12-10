@@ -90,8 +90,12 @@ type Listener interface {
 // Options configures NewNodeWithOptions.
 type Options struct {
 	Nickname string
-	// Privacy enables rotating addresses and identity-free presence.
+	// Privacy enables rotating addresses and identity-free presence. Such
+	// a node only talks to contacts; pair new ones with invites.
 	Privacy bool
+	// PrivacyAnswerStrangers lets anyone open a session with a privacy-mode
+	// node, which reveals its identity to whoever asks. Off by default.
+	PrivacyAnswerStrangers bool
 	// Courier stores messages for offline peers (always-on devices).
 	Courier bool
 	// DisableMessageSigning saves 3.3 KB per public message.
@@ -133,13 +137,14 @@ func NewNodeWithOptions(seed []byte, o *Options) (*Node, error) {
 		return nil, err
 	}
 	n, err := bitchat.New(bitchat.Config{
-		Identity:              id,
-		Nickname:              o.Nickname,
-		Privacy:               o.Privacy,
-		Courier:               o.Courier,
-		DisableMessageSigning: o.DisableMessageSigning,
-		RejectUnsigned:        o.RejectUnsigned,
-		AnnounceInterval:      time.Duration(o.AnnounceIntervalSeconds) * time.Second,
+		Identity:               id,
+		Nickname:               o.Nickname,
+		Privacy:                o.Privacy,
+		PrivacyAnswerStrangers: o.PrivacyAnswerStrangers,
+		Courier:                o.Courier,
+		DisableMessageSigning:  o.DisableMessageSigning,
+		RejectUnsigned:         o.RejectUnsigned,
+		AnnounceInterval:       time.Duration(o.AnnounceIntervalSeconds) * time.Second,
 	})
 	if err != nil {
 		return nil, err
