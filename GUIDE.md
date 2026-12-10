@@ -234,6 +234,20 @@ blob, _ := node.ExportContacts()   // keep recognition secrets across restarts
 node.ImportContacts(blob)
 ```
 
+A privacy-mode node only talks to contacts: it does not answer strangers
+(the reply would name it) and does not connect to addresses it cannot
+recognise. New contacts pair with an invite:
+
+```go
+invite, _ := alice.CreateInvite(0)        // 65 bytes: show as a QR code (valid 24 h, one use)
+peerID, _ := bob.AcceptInvite(invite)     // session opens by itself when alice is nearby
+
+bitchat.Config{Privacy: true, PrivacyAnswerStrangers: true}   // old behaviour: anyone can connect
+```
+
+A privacy-mode node can also start a session itself with any peer whose
+identity it knows (`node.Connect(id)`); only that peer learns who it is.
+
 Strangers show up as `PeerInfo{Anonymous: true}`. Privacy mode turns off
 broadcast signatures and courier envelopes, because both would reveal your
 identity.

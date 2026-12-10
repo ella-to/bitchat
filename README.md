@@ -26,7 +26,7 @@ The full wire spec is in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 | Groups | **private groups** with creator-managed rosters and key rotation |
 | Channels | **named and geohash location channels** |
 | Voice | **push-to-talk** bursts (codec-agnostic, one signature per burst) |
-| Privacy | **rotating peer IDs**: identity never on air; contacts still recognise you |
+| Privacy | **rotating peer IDs**: identity never on air; only contacts get an answer; new contacts pair with **invites** |
 | Internet | **public relays** over WebSocket bridge meshes worldwide ([cmd/bitchat-relay](cmd/bitchat-relay)); **transparent** relays spend no hops |
 | Reach | **configurable hop limit** (1–255, `Config.TTL` / `SetTTL`), honoured by flooding *and* gossip sync |
 | Contacts | **pinned identities** (`AddPeer`): verified out of band, impostor keys rejected, messages held until keys are known |

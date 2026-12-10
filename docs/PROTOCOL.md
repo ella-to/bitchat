@@ -371,17 +371,44 @@ with `K = HKDF(seed, "bitchat-pq/v1/privacy")` and epoch
 
 ```
 version u8 (1) || epoch u32 || caps u64 || tagCount u8 || tags (8 each) || neighborCount u8 || neighbours
-tag = HMAC-SHA256(secret_contact, "bitchat-pq/v1/tag" || epoch || addr_e)[0:8]
+tag = HMAC-SHA256(secret_contact, "bitchat-pq/v1/tag" || epoch || addr_e || packet timestamp)[0:8]
 ```
 
 Tags are padded with random values to a multiple of 16 and shuffled. After
 any session, the privacy node sends the peer a per-contact recognition
 secret and its nickname (`0x30`, inside the session); the peer then maps
-each new address to the stable identity. Strangers only see anonymous,
-unlinkable presence; they can still handshake with an address (pqXX
-encrypts static keys, and the handshake binds the address to the proven
-identity). Broadcast signatures, signed leaves and courier deposits are
-disabled in privacy mode because they would reveal the identity.
+each new address to the stable identity. The tag covers the packet
+timestamp, senders use strictly increasing timestamps, and a contact
+ignores a presence packet that is not newer than the last it recognised, so
+recorded presence cannot be replayed. Broadcast signatures, signed leaves
+and courier deposits are disabled in privacy mode because they would reveal
+the identity.
+
+Strangers only see anonymous, unlinkable presence, and cannot make the node
+identify itself. In pqXX the responder sends its identity first, encrypted
+only to the initiator's ephemeral key, so a privacy-mode node:
+
+* answers handshake message 1 only if its payload is a **contact proof**
+  `0x01 || HMAC-SHA256(secret, "bitchat-pq/v1/hs-proof" || e || initiatorAddr || responderAddr)[0:16]`,
+  where `secret` is the recognition secret it gave that contact (or an open
+  invite's secret) and `e` is the initiator's ephemeral ML-KEM key from the
+  same message. The proof is useless on another ephemeral key, and a replay
+  of the whole message gets a reply only the real contact can read;
+* never initiates to an address it does not recognise (message 3 would send
+  its identity to whoever answers there);
+* ignores handshake and encrypted packets addressed to its permanent ID,
+  and does not acknowledge courier envelopes: a reaction from the rotating
+  address would reveal which address belongs to that ID.
+
+Contacts always include the proof when they hold a recognition secret for
+the peer. `PrivacyAnswerStrangers` disables these rules.
+
+**Invites** pair two nodes that are not contacts yet. An invite is
+`0x01 || secret [32] || fingerprint [32]` (65 bytes), shown out of band.
+The inviter adds a tag for each open invite to its presence and accepts the
+invite secret as a contact proof; the invitee recognises the inviter with
+it, opens the handshake, and requires the inviter's keys to hash to the
+invite's full fingerprint. Invites are single use and expire (24 h default).
 
 ## 17. Internet relays
 
