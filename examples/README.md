@@ -25,3 +25,4 @@ go run ./examples/01-hello-mesh
 | 15 | [privacy](15-privacy) | rotating addresses; friends recognise, strangers can't | none |
 | 16 | [relay](16-relay) | host a WebSocket relay and connect two nodes through it | none (localhost) |
 | 17 | [invite](17-invite) | two privacy-mode nodes pair with a 65-byte invite | none |
+| 18 | [app-lifecycle](18-app-lifecycle) | restore, run, save on change; an app restart with a message waiting | none |
