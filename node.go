@@ -135,6 +135,12 @@ type Config struct {
 	// CourierTTL is how long our envelopes stay deliverable (default and
 	// maximum 24h).
 	CourierTTL time.Duration
+	// RequireOfflineForwardSecrecy only sends offline messages under a
+	// forward-secret offline key (handed over in a live session with that
+	// peer). Without it, a peer we never had a session with gets an envelope
+	// sealed to its long-term key, which stays readable to whoever steals
+	// that key later; with it, such a message waits for a session instead.
+	RequireOfflineForwardSecrecy bool
 	// Privacy enables rotating ephemeral addresses and identity-free
 	// presence (see privacy.go). It disables broadcast signatures, signed
 	// leaves and sending courier envelopes, which would reveal identity.
@@ -862,6 +868,7 @@ func (n *Node) maintenance() {
 			}
 			outs := n.expireHandshakesLocked(now)
 			outs = append(outs, n.expireRoutesLocked(now)...)
+			n.advanceOfflineLocked(now)
 			n.mu.Unlock()
 			n.transmit(outs)
 			if due {

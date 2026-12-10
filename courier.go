@@ -55,14 +55,21 @@ func (n *Node) shouldUseCourierLocked(to PeerID, t protocol.NoisePayloadType) bo
 	return n.canCourierLocked(to, t) && !p.online
 }
 
-// canCourierLocked reports whether a payload for to may travel sealed in a
-// courier envelope (we know to's keys).
+// canCourierLocked reports whether a payload for to may travel in a
+// courier envelope: under the forward-secret offline key to gave us, or
+// (unless RequireOfflineForwardSecrecy) sealed to to's long-term key.
 func (n *Node) canCourierLocked(to PeerID, t protocol.NoisePayloadType) bool {
 	if n.cfg.DisableCourier || !courierPayload(t) {
 		return false
 	}
 	p := n.peers[to]
-	return p != nil && p.pub != nil
+	if p == nil {
+		return false
+	}
+	if n.hasOfflineKeyLocked(to) {
+		return true
+	}
+	return p.pub != nil && !n.cfg.RequireOfflineForwardSecrecy
 }
 
 func courierKey(ss []byte, env *protocol.CourierEnvelope, from, to PeerID) []byte {
@@ -85,6 +92,14 @@ func courierAD(env *protocol.CourierEnvelope) []byte {
 
 // courierDepositLocked seals a payload for an offline recipient.
 func (n *Node) courierDepositLocked(to PeerID, t protocol.NoisePayloadType, data []byte) ([]outFrame, error) {
+	if c := n.contacts[to]; c != nil && c.offSend != nil {
+		return n.sealedDepositLocked(to, c, t, data) // forward secret
+	}
+	if n.cfg.RequireOfflineForwardSecrecy {
+		return nil, errNoOfflineKey
+	}
+	// No offline key yet (we never had a session with to): fall back to
+	// its long-term key. Readable later by whoever steals that key.
 	p := n.peers[to]
 	if p == nil || p.pub == nil {
 		return nil, errNoCourierKey
@@ -128,17 +143,41 @@ func (n *Node) handleCourier(pkt *protocol.Packet, frame []byte) {
 	switch pkt.Payload[0] {
 	case protocol.CourierDeposit:
 		n.handleDeposit(pkt, frame, false)
+	case protocol.CourierSealed:
+		n.handleSealed(pkt, frame, false)
 	case protocol.CourierDelivery:
 		if !n.isForMe(pkt) {
 			return
 		}
 		inner, err := protocol.Decode(pkt.Payload[1:])
-		if err != nil || inner.Type != protocol.TypeCourierEnvelope || inner.Recipient == nil ||
-			len(inner.Payload) == 0 || inner.Payload[0] != protocol.CourierDeposit {
+		if err != nil || inner.Type != protocol.TypeCourierEnvelope || inner.Recipient == nil || len(inner.Payload) == 0 {
 			return
 		}
-		n.handleDeposit(inner, pkt.Payload[1:], true)
+		switch inner.Payload[0] {
+		case protocol.CourierDeposit:
+			n.handleDeposit(inner, pkt.Payload[1:], true)
+		case protocol.CourierSealed:
+			n.handleSealed(inner, pkt.Payload[1:], true)
+		}
 	}
+}
+
+// carryFor stores an envelope addressed to someone else, if we are a
+// courier and it did not come to us as a delivery.
+func (n *Node) carryFor(pkt *protocol.Packet, sender, recipient PeerID, id [16]byte, frame []byte, expiry time.Time, delivered bool) {
+	if delivered || n.couriers == nil {
+		return
+	}
+	n.mu.Lock()
+	p := n.peers[recipient]
+	online := p != nil && p.online
+	n.mu.Unlock()
+	// A recipient that looks online probably gets the flooded envelope
+	// directly, but "online" lags behind someone walking away (and
+	// senders fall back to couriers exactly when a peer stopped
+	// answering): keep it for a single safety redelivery.
+	n.couriers.add(recipient, sender, id, frame, expiry, online)
+	n.activity(Activity{Kind: ActivityCarried, Type: pkt.Type, From: sender})
 }
 
 // handleDeposit verifies a deposit; it opens it if it is for us, and stores
@@ -161,19 +200,7 @@ func (n *Node) handleDeposit(pkt *protocol.Packet, frame []byte, delivered bool)
 	sender, recipient := pkt.Sender, *pkt.Recipient
 
 	if recipient != n.me {
-		if delivered || n.couriers == nil {
-			return
-		}
-		n.mu.Lock()
-		p := n.peers[recipient]
-		online := p != nil && p.online
-		n.mu.Unlock()
-		// A recipient that looks online probably gets the flooded envelope
-		// directly, but "online" lags behind someone walking away (and
-		// senders fall back to couriers exactly when a peer stopped
-		// answering): keep it for a single safety redelivery.
-		n.couriers.add(recipient, sender, env.ID, frame, expiry, online)
-		n.activity(Activity{Kind: ActivityCarried, Type: pkt.Type, From: sender})
+		n.carryFor(pkt, sender, recipient, env.ID, frame, expiry, delivered)
 		return
 	}
 

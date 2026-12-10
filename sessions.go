@@ -379,6 +379,7 @@ func (n *Node) handleHandshake(pkt *protocol.Packet) {
 
 // establishLocked installs the completed session and flushes the queue.
 func (n *Node) establishLocked(id PeerID, s *session, outs []outFrame) (*SessionEstablished, []outFrame) {
+	initiator := s.hs.Initiator()
 	sess, err := s.hs.Session()
 	if err != nil {
 		s.hs = nil
@@ -408,7 +409,7 @@ func (n *Node) establishLocked(id PeerID, s *session, outs []outFrame) (*Session
 	if !s.hsAddr.IsZero() && s.hsAddr != id {
 		p.addr = s.hsAddr // privacy-mode peer: keep talking to its address
 	}
-	outs = append(outs, n.onSessionLocked(id, sess)...)
+	outs = append(outs, n.onSessionLocked(id, sess, initiator)...)
 
 	for _, q := range s.pending {
 		more, err := n.encryptedFramesLocked(id, sess, q.t, q.data, q.msgID)
@@ -513,13 +514,24 @@ func (n *Node) handleEncrypted(pkt *protocol.Packet) {
 	if p := n.peers[from]; p != nil {
 		p.lastSeen = time.Now()
 	}
+	var outs []outFrame
+	if s.sess == sess {
+		outs = n.sessionKeyUpkeepLocked(from, sess) // the peer holds this session
+	}
 	n.mu.Unlock()
+	n.transmit(outs)
 	n.handleNoisePayload(from, t, data, time.UnixMilli(int64(pkt.Timestamp)), false)
 }
 
 // handleNoisePayload dispatches a decrypted payload (from a session or a
 // courier envelope).
 func (n *Node) handleNoisePayload(from PeerID, t protocol.NoisePayloadType, data []byte, ts time.Time, viaCourier bool) {
+	if viaCourier && !courierPayload(t) {
+		// Anything else may only come from a live session. In particular
+		// payloads that install keys (offline keys, recognition secrets): an
+		// old envelope replayed later would roll those keys back.
+		return
+	}
 	n.mu.Lock()
 	nick := ""
 	if p := n.peers[from]; p != nil {

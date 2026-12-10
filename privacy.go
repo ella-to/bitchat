@@ -66,6 +66,18 @@ type contact struct {
 	// seen is the timestamp of the newest presence packet recognised for
 	// this contact (older ones are replays).
 	seen uint64
+	// Forward-secret offline keys (offline.go): offSend is the key this
+	// contact gave us to reach it with; offRecv are the keys we gave it,
+	// newest first.
+	offSend *offChain
+	offRecv []*offChain
+	// offAcked: the peer confirmed our newest offline key; until then it
+	// is re-sent (offSentAt rate-limits that).
+	offAcked  bool
+	offSentAt time.Time
+	// keysPending: we were the responder of the current session and have
+	// not yet seen proof that the peer holds it, so our keys are not sent.
+	keysPending bool
 }
 
 // invite is a pairing secret we handed out (see CreateInvite).
@@ -261,9 +273,11 @@ func (n *Node) contactLocked(id PeerID) *contact {
 	return c
 }
 
-// onSessionLocked records the peer as a contact and, in privacy mode, sends
-// it our recognition secret.
-func (n *Node) onSessionLocked(id PeerID, sess *noise.Session) []outFrame {
+// onSessionLocked records the peer as a contact and hands it our keys
+// (see sessionKeysLocked): at once if we initiated the session (the peer
+// established it before us), otherwise once the peer has shown it holds the
+// session (sessionKeyUpkeepLocked).
+func (n *Node) onSessionLocked(id PeerID, sess *noise.Session, initiator bool) []outFrame {
 	c := n.contactLocked(id)
 	c.pairing = false
 	if pub := sess.Remote(); pub != nil {
@@ -272,19 +286,11 @@ func (n *Node) onSessionLocked(id PeerID, sess *noise.Session) []outFrame {
 	if p := n.peers[id]; p != nil && p.nickname != "" {
 		c.nickname = p.nickname
 	}
-	if !n.privacyEnabled() {
+	if !initiator {
+		c.keysPending = true
 		return nil
 	}
-	if c.out == nil {
-		c.out = make([]byte, 32)
-		rand.Read(c.out)
-	}
-	payload, err := (&protocol.Recognition{Secret: c.out, Nickname: n.nickname}).Encode()
-	if err != nil {
-		return nil
-	}
-	outs, _ := n.encryptedFramesLocked(id, sess, protocol.NoiseRecognition, payload, "")
-	return outs
+	return n.sessionKeysLocked(id, c, sess)
 }
 
 func (n *Node) handleRecognition(from PeerID, data []byte) {
@@ -447,25 +453,55 @@ func (n *Node) handleAnnounceV2(pkt *protocol.Packet, ingress linkKey, outerTTL 
 }
 
 type contactExport struct {
-	ID       PeerID `json:"id"`
-	Out      []byte `json:"out,omitempty"`
-	In       []byte `json:"in,omitempty"`
-	Nickname string `json:"nickname,omitempty"`
-	KEM      []byte `json:"kem,omitempty"`
-	DSA      []byte `json:"dsa,omitempty"`
-	FP       []byte `json:"fp,omitempty"`
-	Pairing  bool   `json:"pairing,omitempty"`
+	ID       PeerID        `json:"id"`
+	Out      []byte        `json:"out,omitempty"`
+	In       []byte        `json:"in,omitempty"`
+	Nickname string        `json:"nickname,omitempty"`
+	KEM      []byte        `json:"kem,omitempty"`
+	DSA      []byte        `json:"dsa,omitempty"`
+	FP       []byte        `json:"fp,omitempty"`
+	Pairing  bool          `json:"pairing,omitempty"`
+	OffSend  *chainExport  `json:"offSend,omitempty"`
+	OffRecv  []chainExport `json:"offRecv,omitempty"`
 }
 
-// ExportContacts serialises contacts and their recognition secrets
-// (secret: store it encrypted) so privacy-mode recognition survives
-// restarts.
+// chainExport is one offline key at the hour it had been stepped to.
+type chainExport struct {
+	Gen     [8]byte   `json:"gen"`
+	Epoch   uint32    `json:"epoch"`
+	Key     []byte    `json:"key"`
+	EraseAt time.Time `json:"eraseAt,omitempty"`
+}
+
+func exportChain(c *offChain) chainExport {
+	return chainExport{Gen: c.gen, Epoch: c.epoch, Key: append([]byte(nil), c.key...), EraseAt: c.eraseAt}
+}
+
+func importChain(e chainExport) *offChain {
+	return &offChain{gen: e.Gen, epoch: e.Epoch, key: append([]byte(nil), e.Key...), eraseAt: e.EraseAt}
+}
+
+// ExportContacts serialises contacts with their secrets (store it
+// encrypted): privacy-mode recognition secrets and the forward-secret
+// offline keys. Save it whenever a session was established and when going
+// to the background, and restore it with ImportContacts before Start.
+// Without it, offline messages sent to this node under the lost keys cannot
+// be read (the next live session issues new ones).
 func (n *Node) ExportContacts() ([]byte, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	n.advanceOfflineLocked(time.Now()) // never write out keys that should be gone
 	var out []contactExport
 	for _, c := range n.contacts {
-		out = append(out, contactExport{c.id, c.out, c.in, c.nickname, c.kem, c.dsa, c.fp, c.pairing})
+		e := contactExport{ID: c.id, Out: c.out, In: c.in, Nickname: c.nickname, KEM: c.kem, DSA: c.dsa, FP: c.fp, Pairing: c.pairing}
+		if c.offSend != nil {
+			s := exportChain(c.offSend)
+			e.OffSend = &s
+		}
+		for _, r := range c.offRecv {
+			e.OffRecv = append(e.OffRecv, exportChain(r))
+		}
+		out = append(out, e)
 	}
 	return json.Marshal(out)
 }
@@ -479,12 +515,22 @@ func (n *Node) ImportContacts(b []byte) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	for _, e := range in {
-		n.contacts[e.ID] = &contact{id: e.ID, out: e.Out, in: e.In, nickname: e.Nickname, kem: e.KEM, dsa: e.DSA, fp: e.FP, pairing: e.Pairing}
+		c := &contact{id: e.ID, out: e.Out, in: e.In, nickname: e.Nickname, kem: e.KEM, dsa: e.DSA, fp: e.FP, pairing: e.Pairing}
+		if e.OffSend != nil && len(e.OffSend.Key) == 32 {
+			c.offSend = importChain(*e.OffSend)
+		}
+		for _, r := range e.OffRecv {
+			if len(r.Key) == 32 && len(c.offRecv) < maxOfflineRecv {
+				c.offRecv = append(c.offRecv, importChain(r))
+			}
+		}
+		n.contacts[e.ID] = c
 		if p := n.peers[e.ID]; p == nil && len(e.KEM) > 0 {
 			if pub, err := identity.NewPublicIdentity(e.KEM, e.DSA); err == nil && pub.PeerID() == e.ID {
 				n.peers[e.ID] = &peer{id: e.ID, pub: pub, nickname: e.Nickname}
 			}
 		}
 	}
+	n.advanceOfflineLocked(time.Now()) // a backup may be older than the retention window
 	return nil
 }
