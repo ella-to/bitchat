@@ -211,3 +211,143 @@ func TestHeldSessionPacketsAreBounded(t *testing.T) {
 		t.Fatalf("taking the held packets left the accounting wrong (%d -> %d)", before, a.earlyBytes)
 	}
 }
+
+// A group message reaches a member before the key it needs (the key travels
+// in a private session, the message is a broadcast): it is shown as soon as
+// the key arrives, once.
+func TestGroupMessageBeforeItsKey(t *testing.T) {
+	raw := newRawLink()
+	var once sync.Once
+	a, b := chaosNodes(t, time.Millisecond, func(c *Config) {
+		if c.Nickname == "B" {
+			once.Do(func() { c.Transports = append(c.Transports, raw) })
+		}
+	})
+	c, _ := soloNode(t, "C") // C is fed by hand, to control the order
+	d, _ := soloNode(t, "D")
+
+	// A must know C's and D's keys to invite them.
+	for _, n := range []*testNode{c, d} {
+		if _, err := a.AddPeer(n.Identity().Public(), n.name); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.AddPeer(n.Identity().Public(), n.name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, n := range []*testNode{a, b} {
+		if _, err := c.AddPeer(n.Identity().Public(), n.name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gid, err := a.CreateGroup("crew", b.ID(), c.ID(), d.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, b, 10*time.Second, func(e GroupJoined) bool { return e.Group.ID == gid })
+
+	keyMsg := func() []byte {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		g := a.groups[gid]
+		st := g.state
+		enc, err := (&protocol.GroupKeyMessage{State: &st, Key: append([]byte(nil), g.key...)}).Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return enc
+	}
+	// fromB sends a group message from B and returns its frame, without
+	// C seeing it.
+	fromB := func(text string) []byte {
+		for len(raw.out) > 0 {
+			<-raw.out
+		}
+		if _, err := b.SendGroup(gid, text); err != nil {
+			t.Fatal(err)
+		}
+		return mustFrame(t, raw.nextPacket(t, protocol.TypeGroupMessage, 5*time.Second))
+	}
+	link := anyLinkOrFake(c)
+	got := func(text string) {
+		t.Helper()
+		m := waitFor(t, c, 5*time.Second, func(m GroupMessage) bool { return m.Text == text })
+		if !m.Verified || m.From != b.ID() {
+			t.Fatalf("bad message: %+v", m)
+		}
+	}
+
+	// 1. The first message in a new group beats the invite.
+	first := fromB("sent before C had the invite")
+	c.receive(link, first)
+	noEvent[GroupMessage](t, c, 200*time.Millisecond)
+	c.handleGroupKey(a.ID(), protocol.NoiseGroupInvite, keyMsg())
+	waitFor(t, c, 5*time.Second, func(e GroupJoined) bool { return e.Group.ID == gid })
+	got("sent before C had the invite")
+
+	// 2. A removes D: the key rotates to epoch 2. B has it, C not yet.
+	if err := a.RemoveGroupMembers(gid, d.ID()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, b, 10*time.Second, func(e GroupUpdated) bool { return e.Group.ID == gid && e.Group.Epoch == 2 })
+	second := fromB("sent under the new key")
+	c.receive(link, second)
+	noEvent[GroupMessage](t, c, 200*time.Millisecond)
+	c.handleGroupKey(a.ID(), protocol.NoiseGroupUpdate, keyMsg())
+	waitFor(t, c, 5*time.Second, func(e GroupUpdated) bool { return e.Group.Epoch == 2 })
+	got("sent under the new key")
+
+	// Each was shown once; offering them again changes nothing.
+	c.receive(link, first)
+	c.receive(link, second)
+	noEvent[GroupMessage](t, c, 300*time.Millisecond)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.earlyGroup) != 0 || c.earlyGroupBytes != 0 {
+		t.Fatalf("%d broadcasts (%d bytes) still held", len(c.earlyGroup), c.earlyGroupBytes)
+	}
+}
+
+// Every node sees the broadcasts of groups it is not in. Holding them is
+// limited, and they never push out what the node's own groups wait for.
+func TestHeldGroupBroadcastsAreBounded(t *testing.T) {
+	a, _ := soloNode(t, "A")
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var mine GroupID
+	mine[0] = 1
+	a.groups[mine] = &group{}
+	frame := make([]byte, 4<<10)
+	hold := func(g GroupID, epoch uint32) { a.holdGroupLocked(g, epoch, &protocol.Packet{}, frame) }
+
+	for range 5 {
+		hold(mine, 2)
+	}
+	for i := range 2000 { // traffic of 2000 other groups
+		var g GroupID
+		g[0], g[1], g[2] = 2, byte(i), byte(i>>8)
+		hold(g, 1)
+	}
+	if len(a.earlyGroup) > maxEarlyGroupTotal || a.earlyGroupBytes > maxEarlyGroupBytes {
+		t.Fatalf("%d broadcasts, %d bytes held", len(a.earlyGroup), a.earlyGroupBytes)
+	}
+	if got := a.takeEarlyGroupLocked(mine, 2); len(got) != 5 {
+		t.Fatalf("foreign traffic pushed out our own group: %d of 5 left", len(got))
+	}
+	for range 100 { // one group cannot take the whole store either
+		hold(mine, 3)
+	}
+	if got := a.takeEarlyGroupLocked(mine, 2); len(got) != 0 {
+		t.Fatalf("released %d broadcasts of a newer epoch than the key", len(got))
+	}
+	if got := a.takeEarlyGroupLocked(mine, 3); len(got) != maxEarlyGroupPerGroup {
+		t.Fatalf("one group holds %d broadcasts, limit %d", len(got), maxEarlyGroupPerGroup)
+	}
+	sum := 0
+	for _, e := range a.earlyGroup {
+		sum += len(e.frame)
+	}
+	if sum != a.earlyGroupBytes {
+		t.Fatalf("accounting: %d bytes held, %d counted", sum, a.earlyGroupBytes)
+	}
+}

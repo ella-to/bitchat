@@ -24,6 +24,102 @@ import (
 // encrypted with XChaCha20-Poly1305 under the current key and (by default)
 // signed by the sender with ML-DSA. Removing a member rotates the key.
 
+// The key travels in a private session and the messages are broadcasts, so
+// the two take different routes: a message often arrives before the key it
+// needs (the first message after an invite, or after a rotation). Such
+// messages are held (bounded) and opened when the key arrives.
+const (
+	maxEarlyGroupPerGroup = 32
+	maxEarlyGroupTotal    = 256
+	maxEarlyGroupBytes    = 2 << 20
+	earlyGroupLifetime    = 10 * time.Minute
+)
+
+// earlyGroupPacket is a group broadcast waiting for its key.
+type earlyGroupPacket struct {
+	group GroupID
+	epoch uint32
+	pkt   *protocol.Packet
+	frame []byte
+	at    time.Time
+}
+
+// holdGroupLocked keeps a group broadcast whose key we do not hold yet.
+// When the store is full the oldest entry goes, and entries of groups we
+// are not in go first: every node sees the traffic of groups it merely
+// relays, and that must not push out what its own groups are waiting for.
+func (n *Node) holdGroupLocked(group GroupID, epoch uint32, pkt *protocol.Packet, frame []byte) {
+	if len(frame) > maxEarlyGroupBytes {
+		return
+	}
+	now := time.Now()
+	n.earlyGroup = slices.DeleteFunc(n.earlyGroup, func(e earlyGroupPacket) bool {
+		if now.Sub(e.at) < earlyGroupLifetime {
+			return false
+		}
+		n.earlyGroupBytes -= len(e.frame)
+		return true
+	})
+	evict := func(match func(earlyGroupPacket) bool) bool {
+		i := slices.IndexFunc(n.earlyGroup, match) // the store is in arrival order
+		if i < 0 {
+			return false
+		}
+		n.earlyGroupBytes -= len(n.earlyGroup[i].frame)
+		n.earlyGroup = slices.Delete(n.earlyGroup, i, i+1)
+		return true
+	}
+	same := func(e earlyGroupPacket) bool { return e.group == group }
+	foreign := func(e earlyGroupPacket) bool { return n.groups[e.group] == nil }
+	any := func(earlyGroupPacket) bool { return true }
+
+	held := 0
+	for _, e := range n.earlyGroup {
+		if e.group == group {
+			held++
+		}
+	}
+	if held >= maxEarlyGroupPerGroup {
+		evict(same)
+	}
+	for len(n.earlyGroup) >= maxEarlyGroupTotal || n.earlyGroupBytes+len(frame) > maxEarlyGroupBytes {
+		if !evict(foreign) && !evict(any) {
+			break
+		}
+	}
+	n.earlyGroup = append(n.earlyGroup, earlyGroupPacket{group: group, epoch: epoch, pkt: pkt, frame: frame, at: now})
+	n.earlyGroupBytes += len(frame)
+}
+
+// takeEarlyGroupLocked removes and returns the held broadcasts of a group
+// up to a key epoch.
+func (n *Node) takeEarlyGroupLocked(group GroupID, epoch uint32) []earlyGroupPacket {
+	var out []earlyGroupPacket
+	n.earlyGroup = slices.DeleteFunc(n.earlyGroup, func(e earlyGroupPacket) bool {
+		if e.group != group || e.epoch > epoch {
+			return false
+		}
+		n.earlyGroupBytes -= len(e.frame)
+		if time.Since(e.at) < earlyGroupLifetime {
+			out = append(out, e)
+		}
+		return true
+	})
+	return out
+}
+
+// releaseEarlyGroup opens the broadcasts that waited for a key.
+func (n *Node) releaseEarlyGroup(early []earlyGroupPacket) {
+	for _, e := range early {
+		switch e.pkt.Type {
+		case protocol.TypeGroupMessage:
+			n.groupMessage(e.pkt, e.frame, true)
+		case protocol.TypeGroupFile:
+			n.groupFile(e.pkt, e.frame, true)
+		}
+	}
+}
+
 // GroupID identifies a group.
 type GroupID = protocol.GroupID
 
@@ -178,6 +274,7 @@ func (n *Node) distributeGroup(g *group, members, removed []PeerID) error {
 func (n *Node) LeaveGroup(id GroupID) {
 	n.mu.Lock()
 	delete(n.groups, id)
+	n.takeEarlyGroupLocked(id, ^uint32(0))
 	n.mu.Unlock()
 }
 
@@ -296,6 +393,7 @@ func (n *Node) handleGroupKey(from PeerID, t protocol.NoisePayloadType, data []b
 	if !st.Has(n.me) || len(m.Key) == 0 {
 		if g != nil {
 			delete(n.groups, st.ID)
+			n.takeEarlyGroupLocked(st.ID, ^uint32(0))
 			n.mu.Unlock()
 			n.events.push(GroupRemoved{GroupID: st.ID})
 			return
@@ -312,17 +410,23 @@ func (n *Node) handleGroupKey(from PeerID, t protocol.NoisePayloadType, data []b
 	}
 	g.state, g.key = *st, m.Key
 	info := n.groupInfoLocked(g)
+	early := n.takeEarlyGroupLocked(st.ID, st.Epoch)
 	n.mu.Unlock()
 	if isNew {
 		n.events.push(GroupJoined{Group: info})
 	} else {
 		n.events.push(GroupUpdated{Group: info})
 	}
+	n.releaseEarlyGroup(early) // messages that got here before this key
 }
 
 // handleGroupMessage decrypts a group broadcast if we are a member.
 func (n *Node) handleGroupMessage(pkt *protocol.Packet, frame []byte) {
-	gid, from, nick, verified, pt := n.openGroup(pkt, frame)
+	n.groupMessage(pkt, frame, false)
+}
+
+func (n *Node) groupMessage(pkt *protocol.Packet, frame []byte, held bool) {
+	gid, from, nick, verified, pt := n.openGroup(pkt, frame, held)
 	if pt == nil {
 		return
 	}
@@ -338,7 +442,11 @@ func (n *Node) handleGroupMessage(pkt *protocol.Packet, frame []byte) {
 
 // handleGroupFile decrypts a group file if we are a member.
 func (n *Node) handleGroupFile(pkt *protocol.Packet, frame []byte) {
-	gid, from, nick, verified, pt := n.openGroup(pkt, frame)
+	n.groupFile(pkt, frame, false)
+}
+
+func (n *Node) groupFile(pkt *protocol.Packet, frame []byte, held bool) {
+	gid, from, nick, verified, pt := n.openGroup(pkt, frame, held)
 	if pt == nil {
 		return
 	}
@@ -355,7 +463,10 @@ func (n *Node) handleGroupFile(pkt *protocol.Packet, frame []byte) {
 // openGroup checks a group packet's signature, keeps it for gossip sync and
 // decrypts it if we are a member and the sender is on the roster. pt is nil
 // if the packet is not for us.
-func (n *Node) openGroup(pkt *protocol.Packet, frame []byte) (gid GroupID, from PeerID, nick string, verified bool, pt []byte) {
+//
+// held marks a broadcast that waited for its key: it was counted as seen
+// when it arrived, and is not held a second time.
+func (n *Node) openGroup(pkt *protocol.Packet, frame []byte, held bool) (gid GroupID, from PeerID, nick string, verified bool, pt []byte) {
 	gc, err := protocol.DecodeGroupCiphertext(pkt.Payload)
 	if err != nil {
 		return
@@ -364,10 +475,12 @@ func (n *Node) openGroup(pkt *protocol.Packet, frame []byte) (gid GroupID, from 
 	if !ok || !n.acceptUnsigned(pkt, verified) {
 		return // forged signature
 	}
-	if _, first := n.firstContent(pkt); !first {
-		return // the same message in another encoding
+	if !held {
+		if _, first := n.firstContent(pkt); !first {
+			return // the same message in another encoding
+		}
+		n.syncs.add(pkt, frame) // members that are away can catch up via any node
 	}
-	n.syncs.add(pkt, frame) // members that are away can catch up via any node
 
 	n.mu.Lock()
 	g := n.groups[gc.Group]
@@ -385,6 +498,9 @@ func (n *Node) openGroup(pkt *protocol.Packet, frame []byte) (gid GroupID, from 
 			key = g.prevKey
 		}
 		members = g.state.Members
+	}
+	if !held && (g == nil || gc.Epoch > g.state.Epoch) {
+		n.holdGroupLocked(gc.Group, gc.Epoch, pkt, frame) // its key may be on the way
 	}
 	from = n.resolveLocked(pkt.Sender)
 	n.mu.Unlock()

@@ -292,8 +292,11 @@ type Node struct {
 	// parked holds signed broadcasts waiting for their sender's keys.
 	parked      map[PeerID][]parkedPacket
 	parkedCount int
-	ttl         atomic.Uint32 // hop limit of originated packets (Config.TTL)
-	leaving     atomic.Bool   // Close has begun: no more announces
+	// earlyGroup holds group broadcasts waiting for their key (groups.go).
+	earlyGroup      []earlyGroupPacket
+	earlyGroupBytes int
+	ttl             atomic.Uint32 // hop limit of originated packets (Config.TTL)
+	leaving         atomic.Bool   // Close has begun: no more announces
 
 	transports []transport.Transport
 	seen       *dedup
