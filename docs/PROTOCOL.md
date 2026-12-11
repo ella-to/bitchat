@@ -232,6 +232,15 @@ acknowledgement (§12), `0x7F` opaque application data. Receivers
 acknowledge messages and files with `delivered` and deduplicate by message
 ID. Traffic that cannot be decrypted triggers a (rate-limited) new handshake.
 
+**Order.** Nothing here depends on arrival order. Transport messages are
+accepted in any order inside the replay window. The peer that writes
+handshake message 4 sends its queued payloads right behind it, and on a mesh
+those small packets overtake the fragmented handshake message, so a receiver
+keeps transport messages that arrive while a handshake with their sender is
+running (at most 32 packets and 256 KiB per peer, 4 MiB in total) and opens
+them when it completes; if it fails they are discarded. Applications get
+messages in arrival order and sort by the authenticated packet timestamp.
+
 ## 8. Files
 
 TLV with 4-byte lengths: `0x04` id, `0x01` name, `0x02` MIME type,
@@ -369,6 +378,13 @@ Group messages are flooded, ML-DSA signed by default, and kept in gossip
 sync so members catch up through any node. Receivers keep the previous
 epoch's key only for the sync window plus clock skew after a rotation
 (removed members still hold it), then erase it.
+
+The key travels in a session and the messages are broadcasts, so a message
+often arrives before the invite or update carrying its key. Receivers hold
+group broadcasts for a group or epoch they have no key for (after the
+signature check; at most 32 per group, 256 and 2 MiB in total, 10 minutes;
+groups the node is not in are evicted first) and open them when the key
+arrives.
 
 `groupFile` (0x26) carries a File TLV (§8) the same way, with the label
 `"bitchat-pq/v1/group-file"` in the associated data, so a file can never be

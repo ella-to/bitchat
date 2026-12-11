@@ -130,6 +130,15 @@ for ev := range node.Events() {
 
 Events are queued, so the mesh never blocks on you. The channel closes on `node.Close()`.
 
+Messages arrive in arrival order, not in the order they were sent (a mesh
+reorders, and a courier delivers late). Sort when you show them:
+
+```go
+sort.SliceStable(conversation, func(i, j int) bool {       // stable: ties keep arrival order
+	return conversation[i].Timestamp.Before(conversation[j].Timestamp)   // sender's clock, authenticated
+})
+```
+
 ## Send
 
 ```go

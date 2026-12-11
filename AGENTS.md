@@ -111,6 +111,7 @@ node.SendPrivateID(peer, id, text)           // resend with the SAME id if no De
 
 - Delivery is not guaranteed. Wait for `Delivered{MessageID}`; resend with the same ID. Receivers drop the duplicate and acknowledge again.
 - `PrivateMessage.ViaCourier == true`: it was sent while you were offline.
+- Events arrive in **arrival order, not send order**. Sort each conversation by `Timestamp` (the sender's clock, authenticated), then by arrival. A courier message can arrive hours late with an old timestamp: insert it where it belongs.
 - Dedupe in your database: private on `(From, ID)`, group on `(GroupID, From, ID)`, public and channel on `ID` (the same on every device).
 - `Verified == false` means "nobody proved who wrote this". Show it as such, or set `RejectUnsigned`.
 - `PeerInfo.Anonymous == true`: a privacy-mode peer you cannot identify. It does not answer strangers; pair with an invite.
@@ -183,6 +184,7 @@ Each one closed a real hole. A test guards each.
 | Payloads that install keys come only from a live session, never from an envelope | `handleNoisePayload` |
 | A responder sends its keys only after decrypting something in the session; offline keys are re-sent until acknowledged | `sessionKeyUpkeepLocked` (offline.go) |
 | Offline chains only move forward and erase old steps; export never writes keys that should be gone | `advanceOfflineLocked` |
+| A packet that arrives before its session or group key is held, not dropped; the stores are bounded, and a held packet gets no trust until it decrypts | `holdEarlyLocked` (sessions.go), `holdGroupLocked` (groups.go) |
 
 ## Not verified yet
 
