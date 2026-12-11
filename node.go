@@ -68,7 +68,7 @@ func (n *Node) evictPeerLocked() {
 	}
 	if victim != nil {
 		delete(n.peers, victim.id)
-		delete(n.sessions, victim.id)
+		n.dropSessionLocked(victim.id)
 	}
 }
 
@@ -265,16 +265,19 @@ type Node struct {
 	links    map[linkKey]*link
 	peers    map[PeerID]*peer
 	sessions map[PeerID]*session
-	groups   map[GroupID]*group
-	channels map[string]bool
-	bursts   map[burstKey]*burstState
-	contacts map[PeerID]*contact
-	invites  map[string]*invite // open invites, by secret
-	privacy  *privacyState      // nil unless Config.Privacy
-	started  bool
-	closed   bool
-	nextAnn  time.Time
-	nextSync time.Time
+	// earlyBytes is the size of all encrypted packets held for running
+	// handshakes (session.early).
+	earlyBytes int
+	groups     map[GroupID]*group
+	channels   map[string]bool
+	bursts     map[burstKey]*burstState
+	contacts   map[PeerID]*contact
+	invites    map[string]*invite // open invites, by secret
+	privacy    *privacyState      // nil unless Config.Privacy
+	started    bool
+	closed     bool
+	nextAnn    time.Time
+	nextSync   time.Time
 	// lastSyncResp rate-limits answers to sync requests per link.
 	lastSyncResp map[linkKey]time.Time
 	// lastIntro rate-limits reply announces per link.
@@ -862,7 +865,7 @@ func (n *Node) maintenance() {
 				if !p.online && !p.pinned && now.Sub(p.lastSeen) > forgetPeerAfter {
 					if s := n.sessions[id]; s == nil || (s.sess == nil && len(s.pending) == 0) {
 						delete(n.peers, id)
-						delete(n.sessions, id)
+						n.dropSessionLocked(id)
 					}
 				}
 			}

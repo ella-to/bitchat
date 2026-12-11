@@ -16,6 +16,12 @@ const (
 	maxHandshakeAttempts  = 3
 	handshakeRespInterval = 2 * time.Second
 	rehandshakeInterval   = 10 * time.Second
+
+	// Encrypted packets that arrive while a handshake is running are kept
+	// until it finishes (see holdEarlyLocked).
+	maxEarlyPerPeer      = 32
+	maxEarlyBytesPerPeer = 256 << 10
+	maxEarlyBytesTotal   = 4 << 20
 )
 
 // session tracks the post-quantum session state with one identity.
@@ -29,6 +35,9 @@ type session struct {
 	lastResp time.Time // last time we answered a message-1 (rate limit)
 	lastRehs time.Time // last time we re-initiated because of decrypt failure
 	invite   string    // invite the running handshake was admitted with
+	// early holds encrypted packets that arrived during the handshake.
+	early      []*protocol.Packet
+	earlyBytes int
 }
 
 type pendingPayload struct {
@@ -55,6 +64,41 @@ func associatedData(from, to PeerID, ts uint64) []byte {
 	ad = append(ad, from[:]...)
 	ad = append(ad, to[:]...)
 	return binary.BigEndian.AppendUint64(ad, ts)
+}
+
+// holdEarlyLocked keeps an encrypted packet that arrived while a handshake
+// with its sender is running. The peer that writes the last handshake
+// message sends its queued payloads right behind it; on a mesh those small
+// packets overtake the large, fragmented handshake message. Without this
+// they would be dropped and the messages lost.
+//
+// Nothing is known about a held packet yet (anyone can write a sender
+// address), so the store is small and is emptied when the handshake ends.
+func (n *Node) holdEarlyLocked(s *session, pkt *protocol.Packet) {
+	size := len(pkt.Payload)
+	if len(s.early) >= maxEarlyPerPeer || s.earlyBytes+size > maxEarlyBytesPerPeer ||
+		n.earlyBytes+size > maxEarlyBytesTotal {
+		return
+	}
+	s.early = append(s.early, pkt)
+	s.earlyBytes += size
+	n.earlyBytes += size
+}
+
+// takeEarlyLocked empties the store of s and returns what it held.
+func (n *Node) takeEarlyLocked(s *session) []*protocol.Packet {
+	early := s.early
+	n.earlyBytes -= s.earlyBytes
+	s.early, s.earlyBytes = nil, 0
+	return early
+}
+
+// dropSessionLocked forgets the session state kept for id.
+func (n *Node) dropSessionLocked(id PeerID) {
+	if s := n.sessions[id]; s != nil {
+		n.takeEarlyLocked(s)
+		delete(n.sessions, id)
+	}
 }
 
 func (n *Node) sessionLocked(id PeerID) *session {
@@ -254,6 +298,7 @@ func (n *Node) handleHandshake(pkt *protocol.Packet) {
 	fail := func(stage string, err error) {
 		n.log.Debug("handshake failed", "peer", from, "stage", stage, "err", err)
 		s.hs = nil
+		n.takeEarlyLocked(s)
 	}
 	// rebind moves the session to the authenticated identity.
 	rebind := func(remote *identity.PublicIdentity, initiator bool) bool {
@@ -269,6 +314,7 @@ func (n *Node) handleHandshake(pkt *protocol.Packet) {
 		}
 		if id != key {
 			if old := n.sessions[id]; old != nil {
+				n.takeEarlyLocked(old)
 				s.pending = append(old.pending, s.pending...)
 				if s.sess == nil {
 					s.sess = old.sess
@@ -368,12 +414,19 @@ func (n *Node) handleHandshake(pkt *protocol.Packet) {
 		}
 		established, outs = n.establishLocked(key, s, nil)
 	}
+	var early []*protocol.Packet
+	if s.hs == nil {
+		early = n.takeEarlyLocked(s) // the handshake finished, one way or the other
+	}
 	n.mu.Unlock()
 
 	n.transmit(outs)
 	if established != nil {
 		n.events.push(*established)
 		n.releaseParked(established.PeerID)
+		for _, pkt := range early {
+			n.openEncrypted(pkt, true)
+		}
 	}
 }
 
@@ -383,6 +436,7 @@ func (n *Node) establishLocked(id PeerID, s *session, outs []outFrame) (*Session
 	sess, err := s.hs.Session()
 	if err != nil {
 		s.hs = nil
+		n.takeEarlyLocked(s)
 		return nil, outs
 	}
 	sess.SetRekeyPolicy(n.cfg.RekeyInterval, n.cfg.RekeyMessages)
@@ -441,6 +495,7 @@ func (n *Node) expireHandshakesLocked(now time.Time) []outFrame {
 			continue
 		}
 		s.hs = nil
+		n.takeEarlyLocked(s)
 		if s.sess != nil || len(s.pending) == 0 {
 			continue
 		}
@@ -480,13 +535,24 @@ func (n *Node) rehandshakeLocked(id PeerID, s *session) []outFrame {
 	return n.startHandshakeLocked(id, s)
 }
 
-func (n *Node) handleEncrypted(pkt *protocol.Packet) {
+func (n *Node) handleEncrypted(pkt *protocol.Packet) { n.openEncrypted(pkt, false) }
+
+// openEncrypted handles a session packet. held marks one that waited for
+// its handshake to finish: it gets one try and no reaction if that fails.
+func (n *Node) openEncrypted(pkt *protocol.Packet, held bool) {
 	n.mu.Lock()
 	from := n.resolveLocked(pkt.Sender)
 	s := n.sessionLocked(from)
 	sess := s.sess
 	if sess == nil {
-		outs := n.rehandshakeLocked(from, s)
+		var outs []outFrame
+		switch {
+		case held:
+		case s.hs != nil:
+			n.holdEarlyLocked(s, pkt) // probably the first traffic of the session being set up
+		default:
+			outs = n.rehandshakeLocked(from, s)
+		}
 		n.mu.Unlock()
 		n.transmit(outs)
 		return
@@ -495,15 +561,22 @@ func (n *Node) handleEncrypted(pkt *protocol.Packet) {
 
 	pt, err := sess.Decrypt(associatedData(pkt.Sender, *pkt.Recipient, pkt.Timestamp), pkt.Payload)
 	if err != nil {
-		if !errors.Is(err, noise.ErrReplay) {
-			n.mu.Lock()
-			var outs []outFrame
-			if s.sess == sess { // still the same session
-				outs = n.rehandshakeLocked(from, s)
-			}
-			n.mu.Unlock()
-			n.transmit(outs)
+		if held {
+			return
 		}
+		n.mu.Lock()
+		var outs []outFrame
+		switch {
+		case s.sess != sess: // replaced meanwhile
+		case s.hs != nil:
+			// A new session is being set up next to the old one (the peer
+			// restarted): this may already belong to the new one.
+			n.holdEarlyLocked(s, pkt)
+		case !errors.Is(err, noise.ErrReplay):
+			outs = n.rehandshakeLocked(from, s)
+		}
+		n.mu.Unlock()
+		n.transmit(outs)
 		return
 	}
 	t, data, err := protocol.DecodeNoisePayload(pt)

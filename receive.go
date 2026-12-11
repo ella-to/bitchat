@@ -417,7 +417,7 @@ func (n *Node) handleLeave(pkt *protocol.Packet) {
 	p.online = false
 	p.direct = nil
 	nick := p.nickname
-	delete(n.sessions, p.id)
+	n.dropSessionLocked(p.id)
 	n.mu.Unlock()
 	if was {
 		n.events.push(PeerLeft{PeerID: p.id, Nickname: nick})
