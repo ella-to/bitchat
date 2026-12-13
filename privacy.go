@@ -432,9 +432,11 @@ func (n *Node) handleAnnounceV2(pkt *protocol.Packet, ingress linkKey, outerTTL 
 	p.caps = a.Capabilities
 	p.neighbors = a.Neighbors
 	introduce := false
+	p.originTTL = protocol.MaxTTL
 	if outerTTL == protocol.MaxTTL {
 		k := ingress
 		p.direct = &k
+		p.heardOn(k, time.Now())
 		if !wasOnline && !n.isHubLinkLocked(ingress) && time.Since(n.lastIntro[ingress]) > introInterval {
 			n.lastIntro[ingress] = time.Now()
 			introduce = true

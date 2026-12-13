@@ -194,7 +194,13 @@ func (n *Node) handshakeFramesLocked(to PeerID, wire PeerID, step uint8, msg []b
 	if firstAttempt {
 		outs, err = n.directedFramesLocked(pkt, to, nil)
 	} else {
-		outs, err = n.framesLocked(pkt) // retries always flood
+		// Retries always flood, on every link: the way to the peer that the
+		// first attempt took may be the problem.
+		var frames [][]byte
+		frames, err = n.encodeOwn(pkt)
+		for _, f := range frames {
+			outs = append(outs, n.routeLocked(f, nil, nil)...)
+		}
 	}
 	if err != nil {
 		n.log.Debug("handshake encode failed", "err", err)

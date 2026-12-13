@@ -254,8 +254,12 @@ addressed to us, forward the frame with `ttl - 1` after a random 2–80 ms
 delay:
 
 * source-routed packets (§10) go only to the next hop;
-* other directed packets go only to the recipient's link if it is a known
-  direct neighbour, otherwise they are flooded;
+* other directed packets go only to the recipient's links if it is a known
+  direct neighbour, otherwise they are flooded. Hearing a neighbour on a
+  link does not prove that it hears us there (an iPhone without Apple's
+  multicast entitlement receives on the local network but cannot send), so
+  a copy goes out on one link of every transport the neighbour was recently
+  heard on directly, i.e. with the TTL its packets start with;
 * broadcast packets go to every link except the one they arrived on, unless
   that link is *shared* (a GATT server notifying several centrals, or a LAN
   multicast group).
@@ -270,7 +274,8 @@ path has 1–4 intermediate hops, writes them into the route field
 next hop (or the recipient after the last hop); nodes not on the route do not
 relay. Fragments inherit the route. If a routed private message gets no
 `delivered` within 10 s, the sender resends it by flooding and suppresses
-routing to that peer for 60 s; handshake retries always flood.
+routing to that peer for 60 s; handshake retries always flood, on every
+link.
 
 ## 11. Gossip sync
 

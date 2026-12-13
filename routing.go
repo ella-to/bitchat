@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"ella.to/bitchat/protocol"
+	"ella.to/bitchat/transport"
 )
 
 // Source routing.
@@ -39,6 +40,62 @@ func (n *Node) neighborsLocked() []PeerID {
 				out = append(out, p.id)
 			}
 		}
+	}
+	return out
+}
+
+// heard notes that a packet of a neighbour came straight from it on this
+// link: it still has the TTL the neighbour sends with.
+func (n *Node) heard(pkt *protocol.Packet, ingress linkKey, now time.Time) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if _, ok := n.links[ingress]; !ok {
+		return
+	}
+	if p := n.peers[n.resolveLocked(pkt.Sender)]; p != nil && p.online && pkt.TTL == p.originTTL {
+		p.heardOn(ingress, now)
+	}
+}
+
+func (p *peer) heardOn(k linkKey, now time.Time) {
+	if p.heard == nil {
+		p.heard = map[linkKey]time.Time{}
+	}
+	p.heard[k] = now
+}
+
+// linksToLocked returns the links that reach a direct neighbour, or none.
+//
+// Hearing a neighbour on a link does not prove that it hears us there: a
+// phone may receive on the local network without being allowed to send, and
+// a Wi-Fi may pass multicast one way only. Nothing on the link itself
+// tells, and the announce that decides p.direct comes in first on the
+// fastest one. So a copy also goes out on every other transport the
+// neighbour is heard on (the receiver drops duplicates), but on one link of
+// each: two Bluetooth phones usually hold two links, over one radio.
+func (n *Node) linksToLocked(p *peer, ingress *linkKey) []linkKey {
+	if p == nil || p.direct == nil {
+		return nil
+	}
+	usable := func(k linkKey) bool {
+		l, ok := n.links[k]
+		return ok && (ingress == nil || *ingress != k || l.info.Shared)
+	}
+	var out []linkKey
+	if usable(*p.direct) {
+		out = append(out, *p.direct)
+	}
+	best := map[transport.Transport]linkKey{}
+	for k, at := range p.heard {
+		if k.t == p.direct.t && len(out) > 0 || !usable(k) || time.Since(at) > n.cfg.PeerTimeout {
+			continue
+		}
+		if b, ok := best[k.t]; !ok || at.After(p.heard[b]) {
+			best[k.t] = k
+		}
+	}
+	for _, k := range best {
+		out = append(out, k)
 	}
 	return out
 }
@@ -116,12 +173,8 @@ func (n *Node) directedFramesLocked(pkt *protocol.Packet, to PeerID, ack *routed
 	if hops == nil {
 		return n.framesLocked(pkt)
 	}
-	first := n.peers[hops[0]]
-	if first == nil || first.direct == nil {
-		return n.framesLocked(pkt)
-	}
-	l, ok := n.links[*first.direct]
-	if !ok {
+	links := n.linksToLocked(n.peers[hops[0]], nil)
+	if len(links) == 0 {
 		return n.framesLocked(pkt)
 	}
 	pkt.Route = make([]PeerID, len(hops))
@@ -132,9 +185,11 @@ func (n *Node) directedFramesLocked(pkt *protocol.Packet, to PeerID, ack *routed
 	if err != nil {
 		return nil, err
 	}
-	outs := make([]outFrame, len(frames))
-	for i, f := range frames {
-		outs[i] = outFrame{l.key, f}
+	outs := make([]outFrame, 0, len(frames)*len(links))
+	for _, f := range frames {
+		for _, k := range links {
+			outs = append(outs, outFrame{k, f})
+		}
 	}
 	if ack != nil && ack.msgID != "" {
 		n.routedAcks[ack.msgID] = &routedSend{to: to, t: ack.t, data: ack.data, sentAt: time.Now()}
@@ -180,9 +235,9 @@ func (n *Node) expireRoutesLocked(now time.Time) []outFrame {
 }
 
 // routedNextHopLocked decides where a relayed source-routed packet goes.
-// It returns ok=false if we must not relay it (we are not on its route or
-// the next hop is unreachable).
-func (n *Node) routedNextHopLocked(pkt *protocol.Packet, ingress linkKey) (outFrame, bool) {
+// It returns none if we must not relay it (we are not on its route or the
+// next hop is unreachable).
+func (n *Node) routedNextHopLocked(pkt *protocol.Packet, ingress linkKey) []linkKey {
 	idx := -1
 	for i, h := range pkt.Route {
 		if n.isOwnAddr(h) {
@@ -194,39 +249,25 @@ func (n *Node) routedNextHopLocked(pkt *protocol.Packet, ingress linkKey) (outFr
 		if n.cfg.Transparent {
 			return n.transparentNextHopLocked(pkt, ingress)
 		}
-		return outFrame{}, false
+		return nil
 	}
 	next := *pkt.Recipient
 	if idx+1 < len(pkt.Route) {
 		next = pkt.Route[idx+1]
 	}
-	p := n.peers[n.resolveLocked(next)]
-	if p == nil || p.direct == nil {
-		return outFrame{}, false
-	}
-	l, ok := n.links[*p.direct]
-	if !ok || (l.key == ingress && !l.info.Shared) {
-		return outFrame{}, false
-	}
-	return outFrame{key: l.key}, true
+	return n.linksToLocked(n.peers[n.resolveLocked(next)], &ingress)
 }
 
 // transparentNextHopLocked forwards a source-routed packet through a
 // transparent node, which senders do not list in routes (it is invisible to
 // them): the packet goes to the furthest hop along the route (or the
 // recipient) that is our direct neighbour.
-func (n *Node) transparentNextHopLocked(pkt *protocol.Packet, ingress linkKey) (outFrame, bool) {
+func (n *Node) transparentNextHopLocked(pkt *protocol.Packet, ingress linkKey) []linkKey {
 	hops := append(slices.Clone(pkt.Route), *pkt.Recipient)
 	for i := len(hops) - 1; i >= 0; i-- {
-		p := n.peers[n.resolveLocked(hops[i])]
-		if p == nil || p.direct == nil {
-			continue
+		if ks := n.linksToLocked(n.peers[n.resolveLocked(hops[i])], &ingress); len(ks) > 0 {
+			return ks
 		}
-		l, ok := n.links[*p.direct]
-		if !ok || (l.key == ingress && !l.info.Shared) {
-			continue
-		}
-		return outFrame{key: l.key}, true
 	}
-	return outFrame{}, false
+	return nil
 }

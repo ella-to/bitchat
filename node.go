@@ -321,12 +321,17 @@ type link struct {
 }
 
 type peer struct {
-	id        PeerID // stable identity
-	addr      PeerID // current wire address if different from id (privacy mode)
-	nickname  string
-	pub       *identity.PublicIdentity
-	lastSeen  time.Time
-	direct    *linkKey
+	id       PeerID // stable identity
+	addr     PeerID // current wire address if different from id (privacy mode)
+	nickname string
+	pub      *identity.PublicIdentity
+	lastSeen time.Time
+	direct   *linkKey // link its last announce reached us on first, unrelayed
+	// heard is when each link last carried something from this peer that
+	// nobody relayed. It comes from packet headers, which anyone can
+	// write, so it only ever adds links to direct (see linksToLocked).
+	heard     map[linkKey]time.Time
+	originTTL uint8 // TTL the peer's packets start with (from its announce)
 	online    bool
 	caps      uint64
 	neighbors []PeerID // from the peer's last announce (topology)
@@ -748,14 +753,16 @@ func (n *Node) encodeOwn(pkt *protocol.Packet) ([][]byte, error) {
 }
 
 // routeLocked picks the links a frame goes out on. Directed frames go only
-// to the recipient's link when it is a direct neighbour; everything else is
+// to the recipient's links when it is a direct neighbour; everything else is
 // flooded to all links except the ingress (unless the ingress is shared).
 func (n *Node) routeLocked(frame []byte, to *PeerID, ingress *linkKey) []outFrame {
 	if to != nil {
-		if p := n.peers[n.resolveLocked(*to)]; p != nil && p.direct != nil {
-			if l, ok := n.links[*p.direct]; ok && (ingress == nil || *ingress != l.key || l.info.Shared) {
-				return []outFrame{{l.key, frame}}
+		if ks := n.linksToLocked(n.peers[n.resolveLocked(*to)], ingress); len(ks) > 0 {
+			outs := make([]outFrame, len(ks))
+			for i, k := range ks {
+				outs[i] = outFrame{k, frame}
 			}
+			return outs
 		}
 	}
 	outs := make([]outFrame, 0, len(n.links))
@@ -858,7 +865,7 @@ func (n *Node) maintenance() {
 			for id, p := range n.peers {
 				if p.online && now.Sub(p.lastSeen) > n.cfg.PeerTimeout {
 					p.online = false
-					p.direct = nil
+					p.direct, p.heard = nil, nil
 					n.events.push(PeerLeft{PeerID: p.id, Nickname: p.nickname, TimedOut: true})
 				}
 				if !p.online && p.pub == nil {
@@ -929,6 +936,7 @@ func (h handler) LinkDown(t transport.Transport, id transport.LinkID) {
 	delete(n.lastIntro, k)
 	delete(n.lastSyncResp, k)
 	for _, p := range n.peers {
+		delete(p.heard, k)
 		if p.direct != nil && *p.direct == k {
 			p.direct = nil
 		}

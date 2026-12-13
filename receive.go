@@ -28,6 +28,7 @@ func (n *Node) receive(ingress linkKey, frame []byte) {
 		return
 	}
 	now := time.Now()
+	n.heard(pkt, ingress, now) // copies count: they tell which links reach the sender
 	if !n.seen.add(protocol.FrameID(frame), now) {
 		if !n.isOwnAddr(pkt.Sender) {
 			n.packetActivity(ActivityDuplicate, pkt, pkt.TTL)
@@ -84,9 +85,8 @@ func (n *Node) relay(pkt *protocol.Packet, frame []byte, ingress linkKey) {
 	n.mu.Lock()
 	var outs []outFrame
 	if len(pkt.Route) > 0 && pkt.Recipient != nil {
-		if o, ok := n.routedNextHopLocked(pkt, ingress); ok {
-			o.frame = out
-			outs = []outFrame{o}
+		for _, k := range n.routedNextHopLocked(pkt, ingress) {
+			outs = append(outs, outFrame{k, out})
 		}
 	} else {
 		outs = n.routeLocked(out, pkt.Recipient, &ingress)
@@ -256,6 +256,7 @@ func (n *Node) handleAnnounce(pkt *protocol.Packet, ingress linkKey, outerTTL ui
 	delete(n.aliases, pkt.Sender) // a proven identity is never an alias
 	p.neighbors = a.Neighbors
 	p.caps = a.Capabilities
+	p.originTTL = a.OriginTTL()
 	if !fresh {
 		n.mu.Unlock()
 		return
@@ -266,6 +267,7 @@ func (n *Node) handleAnnounce(pkt *protocol.Packet, ingress linkKey, outerTTL ui
 	if outerTTL == a.OriginTTL() {
 		k := ingress
 		p.direct = &k
+		p.heardOn(k, time.Now())
 		// A newly seen direct neighbour may have joined a shared link
 		// after our last announce: answer with ours (rate limited). Not
 		// on hub links: every client would answer every newcomer, and the
@@ -415,7 +417,7 @@ func (n *Node) handleLeave(pkt *protocol.Packet) {
 	n.mu.Lock()
 	was := p.online
 	p.online = false
-	p.direct = nil
+	p.direct, p.heard = nil, nil
 	nick := p.nickname
 	n.dropSessionLocked(p.id)
 	n.mu.Unlock()
