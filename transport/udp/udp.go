@@ -28,11 +28,12 @@ type Transport struct {
 	cfg   Config
 	group *net.UDPAddr
 
-	mu     sync.Mutex
-	rx     *net.UDPConn
-	tx     *net.UDPConn
-	closed bool
-	done   chan struct{}
+	mu      sync.Mutex
+	rx      *net.UDPConn
+	tx      *net.UDPConn
+	closed  bool
+	sendErr error // of the last send
+	done    chan struct{}
 }
 
 // New creates a multicast transport.
@@ -102,7 +103,20 @@ func (t *Transport) Send(id transport.LinkID, frame []byte) error {
 		return transport.ErrClosed
 	}
 	_, err := tx.WriteToUDP(frame, t.group)
+	t.mu.Lock()
+	t.sendErr = err
+	t.mu.Unlock()
 	return err
+}
+
+// SendErr is why the last frame could not be sent, or nil. A phone may
+// receive multicast without being allowed to send it (iOS, for apps without
+// the entitlement com.apple.developer.networking.multicast): the transport
+// starts there and hears others, but nobody hears it.
+func (t *Transport) SendErr() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.sendErr
 }
 
 // Close implements transport.Transport.
