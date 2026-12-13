@@ -280,7 +280,12 @@ func (n *Node) handleAnnounce(pkt *protocol.Packet, ingress linkKey, outerTTL ui
 	info := n.peerInfoLocked(p)
 	c := n.contacts[pkt.Sender]
 	pair := c != nil && c.pairing
+	var outs []outFrame
+	if !wasOnline {
+		outs = n.peerAppearedLocked(p.id)
+	}
 	n.mu.Unlock()
+	n.transmit(outs)
 
 	if pair {
 		go func() { _ = n.Connect(pkt.Sender) }() // the inviter is here: finish pairing

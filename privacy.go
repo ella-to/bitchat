@@ -444,7 +444,12 @@ func (n *Node) handleAnnounceV2(pkt *protocol.Packet, ingress linkKey, outerTTL 
 	}
 	info := n.peerInfoLocked(p)
 	pair := match != nil && match.pairing
+	var outs []outFrame
+	if !wasOnline {
+		outs = n.peerAppearedLocked(key)
+	}
 	n.mu.Unlock()
+	n.transmit(outs)
 
 	if introduce {
 		go func() { _ = n.announce(&ingress) }()

@@ -16,6 +16,9 @@ const (
 	maxHandshakeAttempts  = 3
 	handshakeRespInterval = 2 * time.Second
 	rehandshakeInterval   = 10 * time.Second
+	// restartHandshakeAfter is how old an unanswered handshake must be to
+	// be started over when its peer appears.
+	restartHandshakeAfter = 2 * time.Second
 
 	// Encrypted packets that arrive while a handshake is running are kept
 	// until it finishes (see holdEarlyLocked).
@@ -526,6 +529,25 @@ func (n *Node) expireHandshakesLocked(now time.Time) []outFrame {
 		s.pending, s.attempts = nil, 0
 	}
 	return outs
+}
+
+// peerAppearedLocked starts over a handshake that was sent while the peer
+// was not there to hear it, so that what waits for it goes out now and not
+// when that handshake times out.
+func (n *Node) peerAppearedLocked(id PeerID) []outFrame {
+	s := n.sessions[id]
+	if s == nil || s.sess != nil || len(s.pending) == 0 {
+		return nil
+	}
+	if s.hs != nil {
+		if !s.hs.Initiator() || s.hs.NextStep() != 2 || time.Since(s.hsStart) < restartHandshakeAfter {
+			return nil
+		}
+		s.hs = nil
+		n.takeEarlyLocked(s)
+	}
+	s.attempts = 0
+	return n.startHandshakeLocked(id, s)
 }
 
 // rehandshakeLocked re-initiates a session when the peer sends traffic we

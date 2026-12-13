@@ -139,3 +139,22 @@ func TestDirectedTrafficIsNotDoubledOnOneTransport(t *testing.T) {
 		t.Fatalf("%d copies on one transport", len(outs))
 	}
 }
+
+// Something written to someone out of range is delivered as soon as they
+// turn up, not when the handshake that went nowhere times out.
+func TestPendingSessionStartsWhenPeerAppears(t *testing.T) {
+	radioA, radioB := wirePair("radio", 0)
+	nodes := newTestNodesWith(t, map[string]transport.Transport{"A": radioA})
+	later := newTestNodesWith(t, map[string]transport.Transport{"B": newRawLink()})
+	a, b := nodes["A"], later["B"]
+	if err := a.SendData(b.ID(), []byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(restartHandshakeAfter + 100*time.Millisecond)
+	start := time.Now()
+	if err := b.AddTransport(radioB); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, b, 8*time.Second, func(d DataReceived) bool { return string(d.Data) == "hello" })
+	t.Logf("delivered %v after it came into range", time.Since(start).Round(time.Millisecond))
+}
