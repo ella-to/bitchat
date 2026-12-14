@@ -542,3 +542,6 @@ bytes 5-8  frameLen   u32, first chunk only
 
   The tag lets chunks from several centrals interleave on a GATT server that
   cannot tell its clients apart (BlueZ, WinRT).
+* While a link carries much data (over 4 KiB in a second), the peripheral
+  side asks for a short connection interval, and for an ordinary one ten
+  seconds after.

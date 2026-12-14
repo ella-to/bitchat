@@ -10,6 +10,8 @@ void *bc_new(uintptr_t handle, const char *service, const char *characteristic,
 void bc_start(void *driver);
 // Returns 0 on success, -1 unknown link, -2 queue full.
 int bc_write(void *driver, const char *link, const void *data, int len);
+// Asks for a fast (short interval) or an ordinary connection.
+void bc_boost(void *driver, const char *link, int on);
 void bc_stop(void *driver);
 void bc_free(void *driver);
 

@@ -74,6 +74,20 @@ type Driver interface {
 	Stop() error
 }
 
+// Booster is implemented by drivers that can make a connection faster for
+// a while, at the cost of battery (a shorter connection interval, the 2M
+// PHY). The transport turns it on while a link carries much data in either
+// direction, and off a little later. It must not block.
+type Booster interface {
+	Boost(link string, on bool)
+}
+
+const (
+	boostBytes = 4 << 10 // within boostSpan: more than chatting
+	boostSpan  = time.Second
+	boostHold  = 10 * time.Second // after the last burst: changing takes time too
+)
+
 // Config configures the BLE transport.
 type Config struct {
 	// Driver overrides the platform driver (required on Android, where the
@@ -106,6 +120,56 @@ type bleLink struct {
 	shared bool
 	q      chan []byte
 	done   chan struct{}
+
+	// Boosting (mu).
+	spanAt  time.Time
+	span    int // bytes since spanAt
+	boosted bool
+	burstAt time.Time
+}
+
+// carried counts bytes a link moved and boosts it when they are many.
+func (t *Transport) carried(l *bleLink, n int) {
+	b, ok := t.drv.(Booster)
+	if !ok {
+		return
+	}
+	now := time.Now()
+	l.mu.Lock()
+	if now.Sub(l.spanAt) > boostSpan {
+		l.spanAt, l.span = now, 0
+	}
+	l.span += n
+	on := false
+	if l.span >= boostBytes {
+		l.burstAt = now
+		on = !l.boosted
+		l.boosted = true
+	}
+	l.mu.Unlock()
+	if on {
+		b.Boost(l.id, true)
+		time.AfterFunc(boostHold, func() { t.calm(l, b) })
+	}
+}
+
+func (t *Transport) calm(l *bleLink, b Booster) {
+	select {
+	case <-l.done:
+		return
+	default:
+	}
+	l.mu.Lock()
+	left := boostHold - time.Since(l.burstAt)
+	if left <= 0 {
+		l.boosted = false
+	}
+	l.mu.Unlock()
+	if left > 0 {
+		time.AfterFunc(left, func() { t.calm(l, b) })
+		return
+	}
+	b.Boost(l.id, false)
 }
 
 // New creates a BLE transport using cfg.Driver or the platform default.
@@ -205,6 +269,7 @@ func (t *Transport) writer(l *bleLink) {
 				if err := t.drv.Write(l.id, c); err != nil {
 					break // drop the rest of this frame
 				}
+				t.carried(l, len(c))
 			}
 		}
 	}
@@ -266,8 +331,11 @@ func (e driverEvents) Data(link string, chunk []byte) {
 		a = newAssembler()
 		t.rx[link] = a
 	}
-	h := t.h
+	h, l := t.h, t.links[link]
 	t.mu.Unlock()
+	if l != nil {
+		t.carried(l, len(chunk))
+	}
 	if frame := a.add(chunk, time.Now()); frame != nil && h != nil {
 		h.Frame(t, transport.LinkID(link), frame)
 	}

@@ -76,6 +76,23 @@ func (d *coreBluetoothDriver) Write(link string, chunk []byte) error {
 	}
 }
 
+// Boost implements Booster. Only the peripheral side may ask, so the other
+// phone does it for the links we made to it; both see the same traffic.
+func (d *coreBluetoothDriver) Boost(link string, on bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.ptr == nil {
+		return
+	}
+	cl := C.CString(link)
+	defer C.free(unsafe.Pointer(cl))
+	v := C.int(0)
+	if on {
+		v = 1
+	}
+	C.bc_boost(d.ptr, cl, v)
+}
+
 func (d *coreBluetoothDriver) Stop() error {
 	d.mu.Lock()
 	ptr := d.ptr

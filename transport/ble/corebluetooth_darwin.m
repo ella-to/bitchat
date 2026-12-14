@@ -174,6 +174,19 @@ static NSString *restoreID(NSString *mode, NSString *role) {
   return rc;
 }
 
+// boost asks for a connection with a short interval while much data moves.
+- (void)boost:(NSString *)linkID on:(BOOL)on {
+  dispatch_async(_queue, ^{
+    BCLink *link = self->_links[linkID];
+    if (!link.central || self->_stopped) return;
+    [self->_peripheralManager
+        setDesiredConnectionLatency:on ? CBPeripheralManagerConnectionLatencyLow
+                                       : CBPeripheralManagerConnectionLatencyMedium
+                         forCentral:link.central];
+    [self log:[NSString stringWithFormat:@"%@ connection for %@", on ? @"fast" : @"ordinary", linkID]];
+  });
+}
+
 - (void)drain:(BCLink *)link {
   while (link.queue.count > 0) {
     NSData *next = link.queue.firstObject;
@@ -563,6 +576,12 @@ int bc_write(void *driver, const char *link, const void *data, int len) {
   @autoreleasepool {
     NSData *payload = [NSData dataWithBytes:data length:(NSUInteger)len];
     return [(__bridge BCDriver *)driver write:[NSString stringWithUTF8String:link] data:payload];
+  }
+}
+
+void bc_boost(void *driver, const char *link, int on) {
+  @autoreleasepool {
+    [(__bridge BCDriver *)driver boost:[NSString stringWithUTF8String:link] on:on != 0];
   }
 }
 
