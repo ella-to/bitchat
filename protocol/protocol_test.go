@@ -119,8 +119,8 @@ func TestFragmentRoundTrip(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(fb) > 512 {
-			t.Fatalf("fragment frame %d is %d bytes (> 512)", i, len(fb))
+		if len(fb) > DefaultFrameSize {
+			t.Fatalf("fragment frame %d is %d bytes (> %d)", i, len(fb), DefaultFrameSize)
 		}
 		fp, err := Decode(fb)
 		if err != nil {

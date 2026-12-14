@@ -136,7 +136,9 @@ announce on every new link and in reply to a newly discovered neighbour.
 
 ## 5. Fragmentation
 
-Frames larger than 512 bytes are split. Each fragment is a `fragment` packet
+Frames larger than 2531 bytes are split (receivers take any size up to
+2 MiB; transports with small packets cut frames up themselves, and 2531
+bytes fill exactly five Bluetooth writes of 512, §18). Each fragment is a `fragment` packet
 with the original sender, recipient, timestamp, TTL and route and the payload
 
 ```
@@ -145,9 +147,11 @@ fragmentID [8] random || index u16 || total u16 || originalType u8 || data
 
 where concatenating `data` in index order yields the complete encoded
 original frame (including its signature and padding). Default chunk:
-467 bytes, so each fragment frame is ≤ 512 bytes. Relays forward fragments
+2453 bytes, so each fragment frame is ≤ 2531 bytes, with a source route of
+up to four hops. Relays forward fragments
 individually; only the final recipient(s) reassemble. Receivers bound
-concurrent assemblies (128), size (2 MiB) and lifetime (60 s), and check
+concurrent assemblies (128), size (2 MiB) and lifetime (60 s without a new
+fragment, 10 minutes in all), and check
 that the reassembled packet's sender and type match the fragments.
 
 ## 6. Session handshake: Noise pqXX
@@ -227,6 +231,8 @@ security.
 Payload types: `0x01` private message (TLV `0x00` id, `0x01` content;
 2-byte lengths), `0x02` read receipt, `0x03` delivered, `0x06` group invite,
 `0x07` group update (§13), `0x08` voice packet (§15), `0x20` private file,
+`0x21` file offer, `0x22` file part, `0x23` file acknowledgement (§8),
+`0x40` ping, `0x41` pong,
 `0x30` recognition secret (§16), `0x31` offline key and `0x32` its
 acknowledgement (§12), `0x7F` opaque application data. Receivers
 acknowledge messages and files with `delivered` and deduplicate by message
@@ -245,6 +251,42 @@ messages in arrival order and sort by the authenticated packet timestamp.
 
 TLV with 4-byte lengths: `0x04` id, `0x01` name, `0x02` MIME type,
 `0x03` content (≤ 1 MiB).
+
+A private file for a peer that is online and has the capability `0x4`
+travels as a **transfer** instead of one large message: an offer and
+numbered parts, each a session message of its own, which the receiver
+acknowledges.
+
+```
+transferID = SHA-256("bitchat-pq/v1/transfer" || file ID)[0:8]
+offer 0x21   size u32 || partSize u16 || SHA-256(content) [32] ||
+             3 × (len u8 || value): file ID, name, MIME type
+part  0x22   transferID || index u16 || data   (partSize bytes, the last less)
+ack   0x23   transferID || state u8 || next u16 || bitmap (≤ 64 bytes)
+             state 0: every part before next is here, and those set in the
+                      bitmap (bit 0 of byte 0 is part next)
+             state 1: the whole file is here (now, or delivered before)
+             state 2: unknown transfer: offer it again
+```
+
+The sender uses parts of 2400 bytes and sends the first ones right behind
+the offer. The receiver acknowledges every second part, the first four, and
+at once when one is missing or the file is complete; otherwise within 100 ms.
+State 1 takes the place of `delivered`. The sender keeps a window of 2–256
+parts under way, growing it while parts wait less than 400 ms in queues
+along the path and shrinking it beyond that (after RFC 6817), and halves it
+when parts are lost: those sent clearly before one that arrived, or all when
+nothing is heard for the retransmission timeout (1–20 s). After a timeout, a
+new session, or the peer's return, it makes the offer again and goes on from
+what the answer says is there. Receivers hold an unfinished file for 10
+minutes, at most 4 per peer and 32 MiB in all. Peers without the capability
+get payload `0x20`, absent ones a courier envelope (§12).
+
+**Ping.** `0x40` carries an 8-byte nonce and any ballast; the peer answers
+`0x41` with the nonce. Nodes with the capability `0x4` answer. A ping goes
+out on every link a neighbour is heard on: the answer measures the response
+time and proves that this link works both ways, and transfers then use only
+the fastest proven link.
 
 ## 9. Relaying
 

@@ -15,6 +15,9 @@ const (
 const (
 	CapCourier uint64 = 1 << 0 // stores and forwards envelopes for offline peers
 	CapRelay   uint64 = 1 << 1 // always-on public relay (internet bridge)
+	// CapTransfer: takes files in acknowledged parts, and answers pings.
+	// Every node has it.
+	CapTransfer uint64 = 1 << 2
 )
 
 // Courier envelope kinds (first payload byte of TypeCourierEnvelope).

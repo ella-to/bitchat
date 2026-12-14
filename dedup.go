@@ -67,6 +67,14 @@ func (n *Node) firstDelivery(from PeerID, msgID string) bool {
 	return n.delivered.add(k, time.Now())
 }
 
+// wasDelivered reports whether firstDelivery saw a message before.
+func (n *Node) wasDelivered(from PeerID, msgID string) bool {
+	h := sha256.Sum256(append(from[:], msgID...))
+	n.delivered.mu.Lock()
+	defer n.delivered.mu.Unlock()
+	return n.delivered.hasLocked(binary.BigEndian.Uint64(h[:8]))
+}
+
 // firstContent reports whether a verified broadcast is new, whatever its
 // wire encoding, and returns its content ID. Call it only after the
 // signature (if any) has been checked: recording an ID earlier would let a

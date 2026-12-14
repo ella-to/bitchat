@@ -94,7 +94,8 @@ type Config struct {
 	// they talk to peers that do not sign (privacy mode, or
 	// DisableMessageSigning).
 	RejectUnsigned bool
-	// MaxFrameSize: frames larger than this are fragmented (default 512).
+	// MaxFrameSize: frames larger than this are fragmented (default
+	// protocol.DefaultFrameSize).
 	MaxFrameSize int
 	// FragmentChunk is the payload carried per fragment
 	// (default protocol.DefaultFragmentChunk).
@@ -184,10 +185,10 @@ func (c *Config) setDefaults() {
 		c.PeerTimeout = 3 * c.AnnounceInterval
 	}
 	if c.MaxFrameSize <= 0 {
-		c.MaxFrameSize = 512
+		c.MaxFrameSize = protocol.DefaultFrameSize
 	}
 	if c.FragmentChunk <= 0 {
-		c.FragmentChunk = protocol.DefaultFragmentChunk
+		c.FragmentChunk = protocol.DefaultFragmentChunk - protocol.DefaultFrameSize + c.MaxFrameSize
 	}
 	if c.RelayJitter <= 0 {
 		c.RelayJitter = 80 * time.Millisecond
@@ -213,6 +214,7 @@ func (c *Config) setDefaults() {
 	if c.CourierTTL <= 0 || c.CourierTTL > maxCourierTTL {
 		c.CourierTTL = maxCourierTTL
 	}
+	c.Capabilities |= protocol.CapTransfer
 	if c.Courier {
 		c.Capabilities |= protocol.CapCourier
 	}
@@ -289,6 +291,13 @@ type Node struct {
 	// aliases maps wire addresses to identities (see address.go).
 	aliases map[PeerID]PeerID
 	addr    atomic.Pointer[addrState]
+	// Files on their way (transfer.go) and pings awaiting an answer
+	// (quality.go).
+	outgoing      map[PeerID][]*outTransfer
+	incoming      map[inKey]*inTransfer
+	transferClock bool // transferTick is due
+	pings         map[[protocol.PingNonceSize]byte]pingSent
+
 	// parked holds signed broadcasts waiting for their sender's keys.
 	parked      map[PeerID][]parkedPacket
 	parkedCount int
@@ -330,13 +339,18 @@ type peer struct {
 	// heard is when each link last carried something from this peer that
 	// nobody relayed. It comes from packet headers, which anyone can
 	// write, so it only ever adds links to direct (see linksToLocked).
-	heard     map[linkKey]time.Time
-	originTTL uint8 // TTL the peer's packets start with (from its announce)
-	online    bool
-	caps      uint64
-	neighbors []PeerID // from the peer's last announce (topology)
-	annTS     uint64   // timestamp of the newest announce seen
-	pinned    bool     // added with AddPeer: never forgotten
+	heard map[linkKey]time.Time
+	// proven holds the links that answered a ping, quality what was
+	// measured on the best of them (quality.go).
+	proven           map[linkKey]linkProof
+	quality          LinkQuality
+	rateAt, rateTold time.Time
+	originTTL        uint8 // TTL the peer's packets start with (from its announce)
+	online           bool
+	caps             uint64
+	neighbors        []PeerID // from the peer's last announce (topology)
+	annTS            uint64   // timestamp of the newest announce seen
+	pinned           bool     // added with AddPeer: never forgotten
 	// anon marks a privacy-mode presence we could not recognise: id is its
 	// current ephemeral address and whoever proves an identity there in a
 	// handshake is accepted. Never set on an identity (pub != nil).
@@ -378,6 +392,9 @@ func New(cfg Config) (*Node, error) {
 		delivered:       newDedup(65536, maxCourierTTL+2*time.Hour),
 		content:         newDedup(max(16384, 4*cfg.MaxSyncItems), cfg.SyncWindow+cfg.MaxClockSkew),
 		reasm:           protocol.NewReassembler(),
+		outgoing:        map[PeerID][]*outTransfer{},
+		incoming:        map[inKey]*inTransfer{},
+		pings:           map[[protocol.PingNonceSize]byte]pingSent{},
 		events:          newEventQueue(10000),
 		stop:            make(chan struct{}),
 	}
@@ -616,7 +633,9 @@ func (n *Node) SendPrivateID(to PeerID, msgID, text string) (string, error) {
 	return m.ID, n.sendEncrypted(to, protocol.NoisePrivateMessage, b, m.ID)
 }
 
-// SendPrivateFile sends an end-to-end encrypted file.
+// SendPrivateFile sends an end-to-end encrypted file. To a peer that is
+// online it travels in parts, with TransferProgress events (transfer.go);
+// data must not change until Delivered.
 func (n *Node) SendPrivateFile(to PeerID, name, mime string, data []byte) (string, error) {
 	return n.SendPrivateFileID(to, newMessageID(), name, mime, data)
 }
@@ -627,6 +646,12 @@ func (n *Node) SendPrivateFileID(to PeerID, fileID, name, mime string, data []by
 		return "", err
 	}
 	f := protocol.File{ID: fileID, Name: name, MIME: mime, Content: data}
+	if len(data) > protocol.MaxFileSize {
+		return "", protocol.ErrTooLarge
+	}
+	if taken, err := n.startTransfer(to, &f); taken {
+		return f.ID, err
+	}
 	b, err := f.Encode()
 	if err != nil {
 		return "", err
@@ -882,6 +907,7 @@ func (n *Node) maintenance() {
 			outs := n.expireHandshakesLocked(now)
 			outs = append(outs, n.expireRoutesLocked(now)...)
 			n.advanceOfflineLocked(now)
+			n.expireTransfersLocked(now)
 			n.mu.Unlock()
 			n.transmit(outs)
 			if due {
@@ -937,6 +963,7 @@ func (h handler) LinkDown(t transport.Transport, id transport.LinkID) {
 	delete(n.lastSyncResp, k)
 	for _, p := range n.peers {
 		delete(p.heard, k)
+		delete(p.proven, k)
 		if p.direct != nil && *p.direct == k {
 			p.direct = nil
 		}

@@ -70,6 +70,27 @@ type FileReceived struct {
 	ViaCourier bool
 }
 
+// TransferProgress tells how far a private file is, on both sides. The
+// sender gets Delivered at the end, the receiver FileReceived; Done is then
+// Size. A transfer whose peer goes away is silent until it is back.
+type TransferProgress struct {
+	PeerID   PeerID
+	ID       string // the file's ID
+	Name     string
+	MIME     string
+	Incoming bool
+	Done     int     // bytes that arrived
+	Size     int     // bytes
+	Rate     float64 // bytes per second (0: not known yet)
+}
+
+// QualityChanged is emitted when the way to a peer was measured, by Probe
+// or by a file.
+type QualityChanged struct {
+	PeerID  PeerID
+	Quality LinkQuality
+}
+
 // DataReceived carries opaque application bytes sent with Node.SendData.
 type DataReceived struct {
 	From PeerID
@@ -191,6 +212,8 @@ func (Delivered) isEvent()          {}
 func (ReadReceipt) isEvent()        {}
 func (FileReceived) isEvent()       {}
 func (DataReceived) isEvent()       {}
+func (TransferProgress) isEvent()   {}
+func (QualityChanged) isEvent()     {}
 func (SessionEstablished) isEvent() {}
 func (SendFailed) isEvent()         {}
 func (LinkChanged) isEvent()        {}

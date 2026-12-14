@@ -117,6 +117,13 @@ node.SendPrivateID(peer, id, text)           // resend with the SAME id if no De
 - `PeerInfo.Anonymous == true`: a privacy-mode peer you cannot identify. It does not answer strangers; pair with an invite.
 - `SendFailed`: no session and no way to leave it with a courier. Tell the user.
 
+## Files
+
+- `SendPrivateFileID` to an online peer sends in parts: watch `TransferProgress` (both sides), and `Delivered` at the end. Asking again for a file that is under way is harmless. Do not change `data` before `Delivered`. `CancelTransfer` stops one.
+- Transfers live in memory. After a restart send the file again under the same ID: the receiver keeps unfinished files 10 minutes and only takes what it lacks.
+- `Probe(peer)` while the user looks at a chat (every few seconds at most) gives `QualityChanged` with the response time and rate.
+- Shrink photos first. Phones do 10–100 KB/s over Bluetooth.
+
 ## Things that bite
 
 - **Import before Start.** Importing later races with incoming traffic.

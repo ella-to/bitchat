@@ -18,6 +18,16 @@ func (n *Node) handleExtendedPayload(from PeerID, t protocol.NoisePayloadType, d
 		n.handleOfflineKey(from, data)
 	case protocol.NoiseOfflineKeyAck:
 		n.handleOfflineKeyAck(from, data)
+	case protocol.NoiseFileOffer:
+		n.handleFileOffer(from, data)
+	case protocol.NoiseFilePart:
+		n.handleFilePart(from, data)
+	case protocol.NoiseFileAck:
+		n.handleFileAck(from, data)
+	case protocol.NoisePing:
+		n.handlePing(from, data)
+	case protocol.NoisePong:
+		n.handlePong(from, data)
 	case protocol.NoiseVoiceFrame:
 		n.mu.Lock()
 		nick := ""

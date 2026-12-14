@@ -482,6 +482,7 @@ func (n *Node) establishLocked(id PeerID, s *session, outs []outFrame) (*Session
 		outs = append(outs, more...)
 	}
 	s.pending = nil
+	outs = append(outs, n.resumeTransfersLocked(id, time.Now())...)
 	n.log.Debug("session established", "peer", id)
 	return &SessionEstablished{
 		PeerID:        id,
@@ -535,19 +536,20 @@ func (n *Node) expireHandshakesLocked(now time.Time) []outFrame {
 // was not there to hear it, so that what waits for it goes out now and not
 // when that handshake times out.
 func (n *Node) peerAppearedLocked(id PeerID) []outFrame {
+	resume := n.resumeTransfersLocked(id, time.Now())
 	s := n.sessions[id]
 	if s == nil || s.sess != nil || len(s.pending) == 0 {
-		return nil
+		return resume
 	}
 	if s.hs != nil {
 		if !s.hs.Initiator() || s.hs.NextStep() != 2 || time.Since(s.hsStart) < restartHandshakeAfter {
-			return nil
+			return resume
 		}
 		s.hs = nil
 		n.takeEarlyLocked(s)
 	}
 	s.attempts = 0
-	return n.startHandshakeLocked(id, s)
+	return append(resume, n.startHandshakeLocked(id, s)...)
 }
 
 // rehandshakeLocked re-initiates a session when the peer sends traffic we

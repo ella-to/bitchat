@@ -201,6 +201,11 @@ const (
 	NoiseOfflineKey     NoisePayloadType = 0x31 // key to reach the sender with while it is offline
 	NoiseOfflineKeyAck  NoisePayloadType = 0x32 // generation [8] of the offline key received
 	NoisePrivateFile    NoisePayloadType = 0x20 // File TLV
+	NoiseFileOffer      NoisePayloadType = 0x21 // FileOffer: a file that follows in parts
+	NoiseFilePart       NoisePayloadType = 0x22 // transfer ID, part number, data
+	NoiseFileAck        NoisePayloadType = 0x23 // FileAck: what has arrived
+	NoisePing           NoisePayloadType = 0x40 // nonce [8], any ballast
+	NoisePong           NoisePayloadType = 0x41 // the ping's nonce
 	NoiseAppData        NoisePayloadType = 0x7F // opaque application bytes
 )
 

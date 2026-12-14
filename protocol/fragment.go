@@ -7,11 +7,18 @@ import (
 	"time"
 )
 
+// DefaultFrameSize is the largest frame sent whole. Transports take frames
+// of any size: Bluetooth cuts them into writes of at most 512 bytes (with a
+// header of 9 bytes in the first and 5 in the others), and this one fills
+// exactly five. Smaller frames waste airtime on headers; larger ones keep
+// other traffic waiting behind them.
+const DefaultFrameSize = 503 + 4*507
+
 // DefaultFragmentChunk is the default number of original-frame bytes carried
-// per fragment. Together with the 16-byte header, sender + recipient IDs and
-// the 13-byte fragment header the fragment frame stays within 512 bytes,
-// which is the largest ATT attribute value.
-const DefaultFragmentChunk = 512 - HeaderSize - 2*PeerIDSize - FragmentHeaderSize // 467
+// per fragment. With the header, sender and recipient IDs, the fragment
+// header and a source route of up to four hops, the fragment stays within
+// DefaultFrameSize.
+const DefaultFragmentChunk = DefaultFrameSize - HeaderSize - 2*PeerIDSize - FragmentHeaderSize - (1 + 4*PeerIDSize)
 
 // Split fragments an encoded frame (as produced by Packet.Marshal for
 // original) into TypeFragment packets carrying at most chunk bytes each.
@@ -64,9 +71,13 @@ type Reassembler struct {
 	parts     map[fragKey]*assembly
 	MaxActive int           // concurrent assemblies (default 128)
 	MaxBytes  int           // per assembly (default MaxFrameSize)
-	Lifetime  time.Duration // default 60s
+	Lifetime  time.Duration // without a new fragment (default 60s)
 	now       func() time.Time
 }
+
+// maxLifetimes caps how long an assembly that keeps growing may take, in
+// Lifetimes: a large file needs minutes on a slow radio.
+const maxLifetimes = 10
 
 type fragKey struct {
 	sender PeerID
@@ -76,6 +87,7 @@ type fragKey struct {
 type assembly struct {
 	total   int
 	got     int
+	last    time.Time // when something last arrived
 	size    int
 	chunks  [][]byte
 	created time.Time
@@ -106,7 +118,7 @@ func (r *Reassembler) Add(sender PeerID, f *Fragment) (frame []byte, done bool) 
 		if len(r.parts) >= r.MaxActive {
 			r.evictOldestLocked()
 		}
-		a = &assembly{total: int(f.Total), chunks: make([][]byte, f.Total), created: now}
+		a = &assembly{total: int(f.Total), chunks: make([][]byte, f.Total), created: now, last: now}
 		r.parts[k] = a
 	}
 	if int(f.Total) != a.total || int(f.Index) >= a.total {
@@ -120,6 +132,7 @@ func (r *Reassembler) Add(sender PeerID, f *Fragment) (frame []byte, done bool) 
 		return nil, false
 	}
 	a.chunks[f.Index] = f.Data
+	a.last = now
 	a.got++
 	a.size += len(f.Data)
 	if a.got < a.total {
@@ -142,7 +155,7 @@ func (r *Reassembler) Pending() int {
 
 func (r *Reassembler) expireLocked(now time.Time) {
 	for k, a := range r.parts {
-		if now.Sub(a.created) > r.Lifetime {
+		if now.Sub(a.last) > r.Lifetime || now.Sub(a.created) > maxLifetimes*r.Lifetime {
 			delete(r.parts, k)
 		}
 	}
