@@ -78,6 +78,7 @@ type TransferProgress struct {
 	ID       string // the file's ID
 	Name     string
 	MIME     string
+	Meta     []byte // protocol.File.Meta
 	Incoming bool
 	Done     int     // bytes that arrived
 	Size     int     // bytes

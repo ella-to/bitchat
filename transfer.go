@@ -178,7 +178,7 @@ func (n *Node) startTransfer(to PeerID, f *protocol.File) (bool, error) {
 		to: to, tid: tid, data: f.Content,
 		offer: protocol.FileOffer{
 			ID: f.ID, Name: f.Name, MIME: f.MIME, Size: len(f.Content),
-			PartSize: protocol.FilePartSize, Hash: sha256.Sum256(f.Content),
+			PartSize: protocol.FilePartSize, Hash: sha256.Sum256(f.Content), Meta: f.Meta,
 		},
 		window: startWindow, slowStart: true, progressAt: now,
 	}
@@ -568,7 +568,7 @@ func (n *Node) progressLocked(t *outTransfer, now time.Time, always bool) {
 	}
 	t.lastEvent = now
 	n.events.push(TransferProgress{
-		PeerID: t.to, ID: t.offer.ID, Name: t.offer.Name, MIME: t.offer.MIME,
+		PeerID: t.to, ID: t.offer.ID, Name: t.offer.Name, MIME: t.offer.MIME, Meta: t.offer.Meta,
 		Done: t.doneBytes, Size: t.offer.Size, Rate: t.meter.rate,
 	})
 }
@@ -613,7 +613,7 @@ func (n *Node) handleFileOffer(from PeerID, data []byte) {
 	case n.wasDelivered(from, o.ID):
 		delete(n.incoming, k)
 		outs = n.sendAckLocked(from, &protocol.FileAck{Transfer: k.tid, State: protocol.FileAckComplete})
-	case in != nil && in.offer == *o:
+	case in != nil && in.offer.Equal(o):
 		in.lastAt = now
 		outs = n.fileAckLocked(in)
 	default:
@@ -704,7 +704,7 @@ func (n *Node) handleFilePart(from PeerID, data []byte) {
 				outs = n.sendAckLocked(from, &protocol.FileAck{Transfer: tid, State: protocol.FileAckUnknown})
 				break
 			}
-			file = &protocol.File{ID: in.offer.ID, Name: in.offer.Name, MIME: in.offer.MIME, Content: content}
+			file = &protocol.File{ID: in.offer.ID, Name: in.offer.Name, MIME: in.offer.MIME, Meta: in.offer.Meta, Content: content}
 			if r := in.meter.finish(now); r > 0 {
 				n.rateLocked(from, r, now)
 			}
@@ -734,13 +734,33 @@ func (n *Node) handleFilePart(from PeerID, data []byte) {
 	n.transmit(outs)
 }
 
+// ArrivingFile returns a file that is on its way from a peer, with what
+// has arrived without a gap from its start: a picture can be shown while it
+// comes. (The content is from that peer, but not yet known to be whole.)
+func (n *Node) ArrivingFile(from PeerID, fileID string) (protocol.File, bool) {
+	n.mu.Lock()
+	in := n.incoming[inKey{from, protocol.NewTransferID(fileID)}]
+	if in == nil {
+		n.mu.Unlock()
+		return protocol.File{}, false
+	}
+	o, parts := in.offer, in.parts[:in.next:in.next]
+	n.mu.Unlock()
+	// (Parts that arrived do not change.)
+	f := protocol.File{ID: o.ID, Name: o.Name, MIME: o.MIME, Meta: o.Meta, Content: make([]byte, 0, len(parts)*o.PartSize)}
+	for _, p := range parts {
+		f.Content = append(f.Content, p...)
+	}
+	return f, true
+}
+
 func (n *Node) arrivingLocked(in *inTransfer, now time.Time, always bool) {
 	if !always && now.Sub(in.lastEvent) < progressEvery {
 		return
 	}
 	in.lastEvent = now
 	n.events.push(TransferProgress{
-		PeerID: in.from, ID: in.offer.ID, Name: in.offer.Name, MIME: in.offer.MIME, Incoming: true,
+		PeerID: in.from, ID: in.offer.ID, Name: in.offer.Name, MIME: in.offer.MIME, Meta: in.offer.Meta, Incoming: true,
 		Done: in.bytes, Size: in.offer.Size, Rate: in.meter.rate,
 	})
 }

@@ -320,15 +320,20 @@ func (n *Node) SendGroupFile(id GroupID, name, mime string, data []byte) (string
 
 // SendGroupFileID is SendGroupFile with a caller-chosen file ID.
 func (n *Node) SendGroupFileID(id GroupID, fileID, name, mime string, data []byte) (string, error) {
-	if err := validMessageID(fileID); err != nil {
-		return "", err
-	}
 	f := protocol.File{ID: fileID, Name: name, MIME: mime, Content: data}
+	return fileID, n.SendGroupFileOf(id, f)
+}
+
+// SendGroupFileOf is SendPrivateFileOf for a group.
+func (n *Node) SendGroupFileOf(id GroupID, f protocol.File) error {
+	if err := validMessageID(f.ID); err != nil {
+		return err
+	}
 	pt, err := f.Encode()
 	if err != nil {
-		return "", err
+		return err
 	}
-	return f.ID, n.sendGroupSealed(id, protocol.TypeGroupFile, pt)
+	return n.sendGroupSealed(id, protocol.TypeGroupFile, pt)
 }
 
 // sendGroupSealed encrypts pt under the group's current key and floods it.

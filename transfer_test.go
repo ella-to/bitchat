@@ -295,3 +295,48 @@ func TestIncomingTransfersAreBounded(t *testing.T) {
 		t.Errorf("%d bytes could arrive at once", total)
 	}
 }
+
+// What a file is comes before it: the receiver knows its Meta from the
+// first event on, and can look at what has arrived so far.
+func TestFileMetaComesFirst(t *testing.T) {
+	a, b, _, _ := radioNodes(t, 60_000, 0)
+	data, meta := randomBytes(120_000), []byte("800x600 and a preview")
+	err := a.SendPrivateFileOf(b.ID(), protocol.File{ID: "pic", Name: "a.jpg", MIME: "image/jpeg", Meta: meta, Content: data})
+	if err != nil {
+		t.Fatal(err)
+	}
+	looked := 0
+	deadline := time.After(30 * time.Second)
+	for {
+		select {
+		case ev := <-b.evs:
+			switch e := ev.(type) {
+			case TransferProgress:
+				if string(e.Meta) != string(meta) {
+					t.Fatalf("meta %q", e.Meta)
+				}
+				if f, ok := b.ArrivingFile(a.ID(), "pic"); ok {
+					if len(f.Content) > 0 {
+						looked++
+					}
+					if string(f.Meta) != string(meta) || !bytes.HasPrefix(data, f.Content) {
+						t.Fatalf("what arrived (%d bytes) is not the beginning of the file", len(f.Content))
+					}
+				}
+			case FileReceived:
+				if string(e.File.Meta) != string(meta) || !bytes.Equal(e.File.Content, data) {
+					t.Fatal("the file differs")
+				}
+				if looked < 2 {
+					t.Fatalf("seen %d times while it came", looked)
+				}
+				if _, ok := b.ArrivingFile(a.ID(), "pic"); ok {
+					t.Fatal("still arriving")
+				}
+				return
+			}
+		case <-deadline:
+			t.Fatal("no file")
+		}
+	}
+}

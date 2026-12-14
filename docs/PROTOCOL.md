@@ -250,7 +250,8 @@ messages in arrival order and sort by the authenticated packet timestamp.
 ## 8. Files
 
 TLV with 4-byte lengths: `0x04` id, `0x01` name, `0x02` MIME type,
-`0x03` content (≤ 1 MiB).
+`0x03` content (≤ 1 MiB), and optionally `0x05` what the application says
+about the file (≤ 1 KiB, opaque: dimensions and a preview, say).
 
 A private file for a peer that is online and has the capability `0x4`
 travels as a **transfer** instead of one large message: an offer and
@@ -261,6 +262,7 @@ acknowledges.
 transferID = SHA-256("bitchat-pq/v1/transfer" || file ID)[0:8]
 offer 0x21   size u32 || partSize u16 || SHA-256(content) [32] ||
              3 × (len u8 || value): file ID, name, MIME type
+             optional: len u16 || the application's bytes (≤ 1 KiB)
 part  0x22   transferID || index u16 || data   (partSize bytes, the last less)
 ack   0x23   transferID || state u8 || next u16 || bitmap (≤ 64 bytes)
              state 0: every part before next is here, and those set in the

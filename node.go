@@ -642,21 +642,27 @@ func (n *Node) SendPrivateFile(to PeerID, name, mime string, data []byte) (strin
 
 // SendPrivateFileID is SendPrivateFile with a caller-chosen file ID.
 func (n *Node) SendPrivateFileID(to PeerID, fileID, name, mime string, data []byte) (string, error) {
-	if err := validMessageID(fileID); err != nil {
-		return "", err
-	}
 	f := protocol.File{ID: fileID, Name: name, MIME: mime, Content: data}
-	if len(data) > protocol.MaxFileSize {
-		return "", protocol.ErrTooLarge
+	return fileID, n.SendPrivateFileOf(to, f)
+}
+
+// SendPrivateFileOf sends a file with all that can be said about it
+// (File.Meta); its ID must be set.
+func (n *Node) SendPrivateFileOf(to PeerID, f protocol.File) error {
+	if err := validMessageID(f.ID); err != nil {
+		return err
+	}
+	if len(f.Content) > protocol.MaxFileSize || len(f.Meta) > protocol.MaxFileMeta {
+		return protocol.ErrTooLarge
 	}
 	if taken, err := n.startTransfer(to, &f); taken {
-		return f.ID, err
+		return err
 	}
 	b, err := f.Encode()
 	if err != nil {
-		return "", err
+		return err
 	}
-	return f.ID, n.sendEncrypted(to, protocol.NoisePrivateFile, b, f.ID)
+	return n.sendEncrypted(to, protocol.NoisePrivateFile, b, f.ID)
 }
 
 // SendReadReceipt tells a peer that a private message was read.

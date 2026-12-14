@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -43,6 +44,13 @@ type FileOffer struct {
 	Size     int
 	PartSize int
 	Hash     [sha256.Size]byte // of the content
+	Meta     []byte            // File.Meta
+}
+
+// Equal reports whether two offers are the same.
+func (o *FileOffer) Equal(p *FileOffer) bool {
+	return o.ID == p.ID && o.Name == p.Name && o.MIME == p.MIME && o.Size == p.Size &&
+		o.PartSize == p.PartSize && o.Hash == p.Hash && bytes.Equal(o.Meta, p.Meta)
 }
 
 // Parts returns the number of parts.
@@ -53,7 +61,7 @@ func (o *FileOffer) PartLen(i int) int { return min(o.PartSize, o.Size-i*o.PartS
 
 // Encode encodes the offer.
 func (o *FileOffer) Encode() ([]byte, error) {
-	if o.Size <= 0 || o.Size > MaxFileSize || o.PartSize <= 0 || o.PartSize > 1<<16-1 || o.Parts() > 1<<16-1 {
+	if o.Size <= 0 || o.Size > MaxFileSize || o.PartSize <= 0 || o.PartSize > 1<<16-1 || o.Parts() > 1<<16-1 || len(o.Meta) > MaxFileMeta {
 		return nil, ErrTooLarge
 	}
 	b := binary.BigEndian.AppendUint32(nil, uint32(o.Size))
@@ -65,6 +73,10 @@ func (o *FileOffer) Encode() ([]byte, error) {
 		}
 		b = append(b, uint8(len(s)))
 		b = append(b, s...)
+	}
+	if len(o.Meta) > 0 {
+		b = binary.BigEndian.AppendUint16(b, uint16(len(o.Meta)))
+		b = append(b, o.Meta...)
 	}
 	return b, nil
 }
@@ -85,6 +97,13 @@ func DecodeFileOffer(b []byte) (*FileOffer, error) {
 		if !utf8.ValidString(*s) {
 			return nil, errTransfer
 		}
+	}
+	if len(b) >= 2 { // (optional; older versions end here)
+		n := int(binary.BigEndian.Uint16(b))
+		if n > MaxFileMeta || len(b) < 2+n {
+			return nil, errTransfer
+		}
+		o.Meta = append([]byte(nil), b[2:2+n]...)
 	}
 	// Tiny parts would make the bookkeeping larger than the file.
 	if o.ID == "" || o.Size <= 0 || o.Size > MaxFileSize || o.PartSize < 256 {

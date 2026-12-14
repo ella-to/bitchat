@@ -277,10 +277,14 @@ const (
 	tlvFileMIME    = 0x02
 	tlvFileContent = 0x03
 	tlvFileID      = 0x04
+	tlvFileMeta    = 0x05
 )
 
 // MaxFileSize bounds file transfers.
 const MaxFileSize = 1 << 20
+
+// MaxFileMeta bounds File.Meta.
+const MaxFileMeta = 1024
 
 // File is a named binary blob.
 type File struct {
@@ -288,14 +292,23 @@ type File struct {
 	Name    string
 	MIME    string
 	Content []byte
+	// Meta is what the application says about the file (at most MaxFileMeta
+	// bytes: a picture's dimensions and a tiny preview, say). Of a file sent
+	// in parts it comes first, before the content.
+	Meta []byte
 }
 
 // Encode encodes the file TLV (4-byte lengths).
 func (f *File) Encode() ([]byte, error) {
-	if len(f.Content) > MaxFileSize {
+	if len(f.Content) > MaxFileSize || len(f.Meta) > MaxFileMeta {
 		return nil, ErrTooLarge
 	}
 	w := newTLV(4)
+	if len(f.Meta) > 0 {
+		if err := w.add(tlvFileMeta, f.Meta); err != nil {
+			return nil, err
+		}
+	}
 	for _, e := range []struct {
 		t uint8
 		v []byte
@@ -324,6 +337,11 @@ func DecodeFile(b []byte) (*File, error) {
 			f.Name = string(v)
 		case tlvFileMIME:
 			f.MIME = string(v)
+		case tlvFileMeta:
+			if len(v) > MaxFileMeta {
+				return ErrTooLarge
+			}
+			f.Meta = append([]byte(nil), v...)
 		case tlvFileContent:
 			if len(v) > MaxFileSize {
 				return ErrTooLarge

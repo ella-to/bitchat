@@ -120,6 +120,7 @@ node.SendPrivateID(peer, id, text)           // resend with the SAME id if no De
 ## Files
 
 - `SendPrivateFileID` to an online peer sends in parts: watch `TransferProgress` (both sides), and `Delivered` at the end. Asking again for a file that is under way is harmless. Do not change `data` before `Delivered`. `CancelTransfer` stops one.
+- `SendPrivateFileOf` takes a `protocol.File` with `Meta`, up to 1 KB of the app's own (dimensions, a tiny preview): the receiver has it with the first `TransferProgress`, before the content. `ArrivingFile` returns what has arrived so far from the start, for showing a picture while it comes.
 - Transfers live in memory. After a restart send the file again under the same ID: the receiver keeps unfinished files 10 minutes and only takes what it lacks.
 - `Probe(peer)` while the user looks at a chat (every few seconds at most) gives `QualityChanged` with the response time and rate.
 - Shrink photos first. Phones do 10–100 KB/s over Bluetooth.
