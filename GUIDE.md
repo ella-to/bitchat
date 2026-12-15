@@ -119,6 +119,7 @@ for ev := range node.Events() {
 	case bitchat.ContactsChanged:    // save ExportContacts now
 
 	case bitchat.ChannelMessage:     // e.Channel, e.From, e.Nickname, e.Text, e.Verified
+	case bitchat.ChannelFileReceived: // e.Channel, e.From, e.Nickname, e.File, e.Verified
 	case bitchat.GroupJoined:        // e.Group.ID, e.Group.Name, e.Group.Members
 	case bitchat.GroupUpdated:       // e.Group (new epoch / roster)
 	case bitchat.GroupRemoved:       // e.GroupID

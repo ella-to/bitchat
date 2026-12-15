@@ -144,6 +144,10 @@ func (n *Node) handle(pkt *protocol.Packet, ingress linkKey, outerTTL uint8, fra
 		if pkt.IsBroadcast() {
 			n.handleChannelMessage(pkt, frame)
 		}
+	case protocol.TypeChannelFile:
+		if pkt.IsBroadcast() {
+			n.handleChannelFile(pkt, frame)
+		}
 	case protocol.TypeGroupMessage:
 		if pkt.IsBroadcast() {
 			n.handleGroupMessage(pkt, frame)

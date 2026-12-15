@@ -173,6 +173,16 @@ type ChannelMessage struct {
 	Verified  bool
 }
 
+// ChannelFileReceived is a public file in a joined channel.
+type ChannelFileReceived struct {
+	Channel   string
+	From      PeerID
+	Nickname  string
+	File      protocol.File
+	Timestamp time.Time
+	Verified  bool
+}
+
 // VoiceFrame carries encoded audio frames from one packet of a burst.
 // Packets may arrive out of order; use Seq for a jitter buffer.
 type VoiceFrame struct {
@@ -205,30 +215,31 @@ type VoiceEnd struct {
 // read.
 type ContactsChanged struct{}
 
-func (ContactsChanged) isEvent()    {}
-func (VoiceFrame) isEvent()         {}
-func (VoiceEnd) isEvent()           {}
-func (ChannelMessage) isEvent()     {}
-func (GroupJoined) isEvent()        {}
-func (GroupUpdated) isEvent()       {}
-func (GroupRemoved) isEvent()       {}
-func (GroupMessage) isEvent()       {}
-func (GroupFileReceived) isEvent()  {}
-func (PeerJoined) isEvent()         {}
-func (PeerUpdated) isEvent()        {}
-func (PeerLeft) isEvent()           {}
-func (PublicMessage) isEvent()      {}
-func (PrivateMessage) isEvent()     {}
-func (Sent) isEvent()               {}
-func (Delivered) isEvent()          {}
-func (ReadReceipt) isEvent()        {}
-func (FileReceived) isEvent()       {}
-func (DataReceived) isEvent()       {}
-func (TransferProgress) isEvent()   {}
-func (QualityChanged) isEvent()     {}
-func (SessionEstablished) isEvent() {}
-func (SendFailed) isEvent()         {}
-func (LinkChanged) isEvent()        {}
+func (ContactsChanged) isEvent()     {}
+func (VoiceFrame) isEvent()          {}
+func (VoiceEnd) isEvent()            {}
+func (ChannelMessage) isEvent()      {}
+func (ChannelFileReceived) isEvent() {}
+func (GroupJoined) isEvent()         {}
+func (GroupUpdated) isEvent()        {}
+func (GroupRemoved) isEvent()        {}
+func (GroupMessage) isEvent()        {}
+func (GroupFileReceived) isEvent()   {}
+func (PeerJoined) isEvent()          {}
+func (PeerUpdated) isEvent()         {}
+func (PeerLeft) isEvent()            {}
+func (PublicMessage) isEvent()       {}
+func (PrivateMessage) isEvent()      {}
+func (Sent) isEvent()                {}
+func (Delivered) isEvent()           {}
+func (ReadReceipt) isEvent()         {}
+func (FileReceived) isEvent()        {}
+func (DataReceived) isEvent()        {}
+func (TransferProgress) isEvent()    {}
+func (QualityChanged) isEvent()      {}
+func (SessionEstablished) isEvent()  {}
+func (SendFailed) isEvent()          {}
+func (LinkChanged) isEvent()         {}
 
 // eventQueue is an unbounded (but capped) FIFO feeding a channel, so the
 // mesh never blocks on a slow consumer.

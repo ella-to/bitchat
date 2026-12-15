@@ -147,7 +147,7 @@ func (n *Node) keyConflictLocked(id PeerID, pub *identity.PublicIdentity) bool {
 func heldBackType(t protocol.MessageType) bool {
 	switch t {
 	case protocol.TypeMessage, protocol.TypeFileTransfer, protocol.TypeGroupMessage,
-		protocol.TypeChannelMessage, protocol.TypeGroupFile:
+		protocol.TypeChannelMessage, protocol.TypeGroupFile, protocol.TypeChannelFile:
 		return true
 	}
 	return false

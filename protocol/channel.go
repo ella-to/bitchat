@@ -61,3 +61,43 @@ func DecodeChannelMessage(b []byte) (*ChannelMessage, error) {
 	}
 	return m, nil
 }
+
+// ChannelFile is the payload of TypeChannelFile: a public file in a named
+// channel. On the wire it is the channel's name (with a 1-byte length),
+// then the file as in TypeFileTransfer.
+type ChannelFile struct {
+	Channel string
+	File    File
+}
+
+// Encode encodes the channel file.
+func (m *ChannelFile) Encode() ([]byte, error) {
+	if m.Channel == "" || len(m.Channel) > MaxChannelNameLen || !utf8.ValidString(m.Channel) {
+		return nil, ErrMalformed
+	}
+	f, err := m.File.Encode()
+	if err != nil {
+		return nil, err
+	}
+	b := make([]byte, 0, 1+len(m.Channel)+len(f))
+	b = append(b, byte(len(m.Channel)))
+	b = append(b, m.Channel...)
+	return append(b, f...), nil
+}
+
+// DecodeChannelFile parses a channel file.
+func DecodeChannelFile(b []byte) (*ChannelFile, error) {
+	if len(b) < 1 || len(b) < 1+int(b[0]) {
+		return nil, ErrShort
+	}
+	n := 1 + int(b[0])
+	name, rest := b[1:n], b[n:]
+	if len(name) == 0 || len(name) > MaxChannelNameLen || !utf8.Valid(name) {
+		return nil, ErrMalformed
+	}
+	f, err := DecodeFile(rest)
+	if err != nil {
+		return nil, err
+	}
+	return &ChannelFile{Channel: string(name), File: *f}, nil
+}

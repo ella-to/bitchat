@@ -56,7 +56,7 @@ func newSyncStore(max, maxBytes int, window time.Duration) *syncStore {
 func syncable(t protocol.MessageType) bool {
 	switch t {
 	case protocol.TypeMessage, protocol.TypeAnnounce, protocol.TypeChannelMessage, protocol.TypeGroupMessage,
-		protocol.TypeGroupFile:
+		protocol.TypeGroupFile, protocol.TypeChannelFile:
 		return true
 	}
 	return false

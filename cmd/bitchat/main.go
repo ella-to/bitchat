@@ -329,6 +329,8 @@ func printEvents(n *bitchat.Node) {
 			fmt.Printf("[%s] [private] <%s>%s %s\n", ts, who(e.Nickname, e.From), via, e.Text)
 		case bitchat.ChannelMessage:
 			fmt.Printf("[%s] [#%s] <%s> %s\n", ts, e.Channel, who(e.Nickname, e.From), e.Text)
+		case bitchat.ChannelFileReceived:
+			fmt.Printf("[%s] [#%s] <%s> sent %s (%d bytes)\n", ts, e.Channel, who(e.Nickname, e.From), e.File.Name, len(e.File.Content))
 		case bitchat.GroupMessage:
 			fmt.Printf("[%s] [group %s] <%s> %s\n", ts, e.GroupID.String()[:8], who(e.Nickname, e.From), e.Text)
 		case bitchat.GroupJoined:

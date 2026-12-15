@@ -113,6 +113,61 @@ func (n *Node) SendChannel(channel, text string) error {
 	return n.sendOwn(pkt)
 }
 
+// SendChannelFile posts a file (max protocol.MaxFileSize) to a channel and
+// returns its ID. It is public and signed, like a channel message, and
+// travels and syncs like one, so keep files small on Bluetooth meshes.
+func (n *Node) SendChannelFile(channel, name, mime string, data []byte) (string, error) {
+	f := protocol.File{ID: newMessageID(), Name: name, MIME: mime, Content: data}
+	return f.ID, n.SendChannelFileOf(channel, f)
+}
+
+// SendChannelFileOf posts a file with all that can be said about it
+// (File.Meta); its ID must be set. Receivers' applications deduplicate by
+// ID, so a file can be posted again.
+func (n *Node) SendChannelFileOf(channel string, f protocol.File) error {
+	c, err := normalizeChannel(channel)
+	if err != nil {
+		return err
+	}
+	if err := validMessageID(f.ID); err != nil {
+		return err
+	}
+	payload, err := (&protocol.ChannelFile{Channel: c, File: f}).Encode()
+	if err != nil {
+		return err
+	}
+	pkt, err := n.newPacket(protocol.TypeChannelFile, nil, payload, !n.cfg.DisableMessageSigning)
+	if err != nil {
+		return err
+	}
+	return n.sendOwn(pkt)
+}
+
+func (n *Node) handleChannelFile(pkt *protocol.Packet, frame []byte) {
+	m, err := protocol.DecodeChannelFile(pkt.Payload)
+	if err != nil || validMessageID(m.File.ID) != nil {
+		return
+	}
+	nick, verified, ok := n.verifiedSender(pkt)
+	if !ok || !n.acceptUnsigned(pkt, verified) {
+		return
+	}
+	if _, first := n.firstContent(pkt); !first {
+		return // the same file in another encoding
+	}
+	n.syncs.add(pkt, frame)
+	n.mu.Lock()
+	joined := n.channels[m.Channel] || n.channels["*"]
+	n.mu.Unlock()
+	if !joined {
+		return
+	}
+	n.events.push(ChannelFileReceived{
+		Channel: m.Channel, From: n.senderID(pkt), Nickname: nick, File: m.File,
+		Timestamp: time.UnixMilli(int64(pkt.Timestamp)), Verified: verified,
+	})
+}
+
 func (n *Node) handleChannelMessage(pkt *protocol.Packet, frame []byte) {
 	m, err := protocol.DecodeChannelMessage(pkt.Payload)
 	if err != nil || len(m.Text) > MaxMessageLen {

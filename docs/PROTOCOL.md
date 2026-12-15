@@ -98,6 +98,7 @@ offset size field
 | 0x2C | announceV2      | broadcast  | never       | identity-free presence (§16) |
 | 0x2D | channelMessage  | broadcast  | default yes | channel TLV (§14) |
 | 0x2E | syncData        | one hop    | no          | one stored frame (§11) |
+| 0x2F | channelFile     | broadcast  | default yes | channel file (§14) |
 
 Timestamps: packets more than 10 minutes in the future or older than the
 sync window (30 minutes) are dropped; duplicate suppression remembers frame
@@ -454,6 +455,10 @@ lowercase), `0x02` text. Location channels are `geo:<geohash>` at
 bitchat's precision levels (2 region, 4 province, 5 city, 6 neighborhood,
 7 block); clients usually join the cell and its 8 neighbours. Every node
 relays and syncs all channels; only joined channels surface to the app.
+
+`channelFile` payload: `nameLen u8 || channel name || File TLV` (§8): a
+public file in a channel, relayed and synced like its messages. Nodes that
+do not know the type still relay it, but do not keep it for others.
 
 ## 15. Voice
 

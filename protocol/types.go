@@ -89,6 +89,7 @@ const (
 	TypeAnnounceV2      MessageType = 0x2C // identity-free presence (privacy mode)
 	TypeChannelMessage  MessageType = 0x2D // public message in a named/geohash channel
 	TypeSyncData        MessageType = 0x2E // gossip sync answer: one stored frame (one hop)
+	TypeChannelFile     MessageType = 0x2F // public file in a named channel
 )
 
 func (t MessageType) String() string {
@@ -123,6 +124,8 @@ func (t MessageType) String() string {
 		return "channelMessage"
 	case TypeSyncData:
 		return "syncData"
+	case TypeChannelFile:
+		return "channelFile"
 	default:
 		return fmt.Sprintf("type(0x%02x)", uint8(t))
 	}

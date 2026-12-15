@@ -95,7 +95,7 @@ msgID, _ := node.SendPrivate(peerID, "hello, post-quantum")   // handshakes auto
 
 Other calls: `SendPublicFile`, `SendPrivateFile`, `SendData` (opaque encrypted
 bytes), `SendReadReceipt`, `Connect`, `Peers`, `SetNickname`, `Fingerprint`,
-`CreateGroup`/`SendGroup`/`SendGroupFile`, `JoinChannel`/`SendChannel`,
+`CreateGroup`/`SendGroup`/`SendGroupFile`, `JoinChannel`/`SendChannel`/`SendChannelFile`,
 `StartVoice`, `Stats`, `SetTTL`, `AddPeer`/`PeerIdentity`,
 `ExportCarried`/`ImportCarried`, and `Send*ID` variants taking the caller's
 message ID (idempotent resends).
