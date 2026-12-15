@@ -131,7 +131,7 @@ func (n *Node) sendEncrypted(to PeerID, t protocol.NoisePayloadType, data []byte
 	if n.shouldUseCourierLocked(to, t) {
 		outs, err := n.courierDepositLocked(to, t, data)
 		n.mu.Unlock()
-		n.transmit(outs)
+		n.transmit(marked(outs, to, msgID))
 		return err
 	}
 	s := n.sessionLocked(to)
@@ -156,6 +156,9 @@ func (n *Node) sendEncrypted(to PeerID, t protocol.NoisePayloadType, data []byte
 }
 
 func (n *Node) encryptedFramesLocked(to PeerID, sess *noise.Session, t protocol.NoisePayloadType, data []byte, msgID string) ([]outFrame, error) {
+	if msgID != "" && t == protocol.NoisePrivateMessage && n.routes.Mode != RouteKnown {
+		return n.deliverLocked(to, sess, data, msgID)
+	}
 	wire := n.addressOfLocked(to)
 	ts := nowMillis()
 	ct, err := sess.Encrypt(associatedData(n.curAddr(), wire, ts), protocol.EncodeNoisePayload(t, data))
@@ -170,7 +173,8 @@ func (n *Node) encryptedFramesLocked(to PeerID, sess *noise.Session, t protocol.
 	if msgID != "" && (t == protocol.NoisePrivateMessage || t == protocol.NoisePrivateFile) {
 		ack = &routedAck{msgID: msgID, t: t, data: data}
 	}
-	return n.directedFramesLocked(pkt, to, ack)
+	outs, err := n.directedFramesLocked(pkt, to, ack)
+	return marked(outs, to, msgID), err
 }
 
 // framesLocked encodes pkt and routes it (flooding, or straight to a
@@ -194,11 +198,11 @@ func (n *Node) handshakeFramesLocked(to PeerID, wire PeerID, step uint8, msg []b
 		return nil
 	}
 	var outs []outFrame
-	if firstAttempt {
+	if firstAttempt && n.routes.Mode != RouteEverywhere {
 		outs, err = n.directedFramesLocked(pkt, to, nil)
 	} else {
-		// Retries always flood, on every link: the way to the peer that the
-		// first attempt took may be the problem.
+		// Retries always flood, on every link (with RouteEverywhere, all do):
+		// the way to the peer that the first attempt took may be the problem.
 		var frames [][]byte
 		frames, err = n.encodeOwn(pkt)
 		for _, f := range frames {
@@ -519,7 +523,7 @@ func (n *Node) expireHandshakesLocked(now time.Time) []outFrame {
 			if n.canCourierLocked(id, q.t) {
 				more, err := n.courierDepositLocked(id, q.t, q.data)
 				if err == nil {
-					outs = append(outs, more...)
+					outs = append(outs, marked(more, id, q.msgID)...)
 					continue
 				}
 			}

@@ -188,7 +188,7 @@ func (n *Node) directedFramesLocked(pkt *protocol.Packet, to PeerID, ack *routed
 	outs := make([]outFrame, 0, len(frames)*len(links))
 	for _, f := range frames {
 		for _, k := range links {
-			outs = append(outs, outFrame{k, f})
+			outs = append(outs, outFrame{key: k, frame: f})
 		}
 	}
 	if ack != nil && ack.msgID != "" {
@@ -207,6 +207,7 @@ type routedAck struct {
 func (n *Node) confirmDelivery(msgID string) {
 	n.mu.Lock()
 	delete(n.routedAcks, msgID)
+	delete(n.deliveries, msgID)
 	n.mu.Unlock()
 }
 

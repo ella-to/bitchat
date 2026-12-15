@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"log/slog"
 	mrand "math/rand/v2"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -158,6 +159,9 @@ type Config struct {
 	// protocol.MaxTTL = 7; 1 reaches direct neighbours only). Change it at
 	// runtime with SetTTL.
 	TTL uint8
+	// Routes is how private messages find their way to peers in reach over
+	// several transports. Change it at runtime with SetRoutes.
+	Routes Routes
 	// Transparent makes this node relay without spending hops: frames are
 	// forwarded with their TTL unchanged, so peers on either side see each
 	// other as direct neighbours. Meant for internet relays, which then
@@ -288,6 +292,10 @@ type Node struct {
 	// routeSuppressed disables source routing to a peer for a while.
 	routedAcks      map[string]*routedSend
 	routeSuppressed map[PeerID]time.Time
+	// routes is Config.Routes as it is now; deliveries, by message ID, are
+	// the messages it sends on until their receipt comes (delivery.go).
+	routes     Routes
+	deliveries map[string]*delivery
 	// aliases maps wire addresses to identities (see address.go).
 	aliases map[PeerID]PeerID
 	addr    atomic.Pointer[addrState]
@@ -385,6 +393,7 @@ func New(cfg Config) (*Node, error) {
 		invites:         map[string]*invite{},
 		routedAcks:      map[string]*routedSend{},
 		routeSuppressed: map[PeerID]time.Time{},
+		deliveries:      map[string]*delivery{},
 		transports:      append([]transport.Transport(nil), cfg.Transports...),
 		seen:            newDedup(max(16384, 4*cfg.MaxSyncItems), cfg.SyncWindow+cfg.MaxClockSkew),
 		syncs:           newSyncStore(cfg.MaxSyncItems, cfg.MaxSyncBytes, cfg.SyncWindow),
@@ -399,6 +408,7 @@ func New(cfg Config) (*Node, error) {
 		stop:            make(chan struct{}),
 	}
 	n.ttl.Store(uint32(cfg.TTL))
+	n.SetRoutes(cfg.Routes)
 	if cfg.Courier {
 		n.couriers = newCourierStore()
 	}
@@ -735,6 +745,7 @@ func (n *Node) newSigned(t protocol.MessageType, to *PeerID, payload []byte) (*p
 type outFrame struct {
 	key   linkKey
 	frame []byte
+	of    *mark // the message it carries, if someone waits to hear that it left
 }
 
 // sendOwn encodes, fragments if necessary, and transmits a packet we
@@ -791,7 +802,7 @@ func (n *Node) routeLocked(frame []byte, to *PeerID, ingress *linkKey) []outFram
 		if ks := n.linksToLocked(n.peers[n.resolveLocked(*to)], ingress); len(ks) > 0 {
 			outs := make([]outFrame, len(ks))
 			for i, k := range ks {
-				outs[i] = outFrame{k, frame}
+				outs[i] = outFrame{key: k, frame: frame}
 			}
 			return outs
 		}
@@ -801,16 +812,32 @@ func (n *Node) routeLocked(frame []byte, to *PeerID, ingress *linkKey) []outFram
 		if ingress != nil && k == *ingress && !l.info.Shared {
 			continue
 		}
-		outs = append(outs, outFrame{k, frame})
+		outs = append(outs, outFrame{key: k, frame: frame})
 	}
 	return outs
 }
 
 func (n *Node) transmit(outs []outFrame) {
+	var left []Sent // one for each message
 	for _, o := range outs {
 		if err := o.key.t.Send(o.key.id, o.frame); err != nil {
 			n.log.Debug("send failed", "transport", o.key.t.Name(), "link", o.key.id, "err", err)
+			continue
 		}
+		if o.of == nil {
+			continue
+		}
+		i := slices.IndexFunc(left, func(s Sent) bool { return s.MessageID == o.of.id && s.PeerID == o.of.to })
+		if i < 0 {
+			i = len(left)
+			left = append(left, Sent{PeerID: o.of.to, MessageID: o.of.id})
+		}
+		if name := o.key.t.Name(); !slices.Contains(left[i].Transports, name) {
+			left[i].Transports = append(left[i].Transports, name)
+		}
+	}
+	for _, s := range left {
+		n.events.push(s)
 	}
 }
 
@@ -868,7 +895,7 @@ func (n *Node) announce(only *linkKey) error {
 	for _, f := range frames {
 		if only != nil {
 			if _, ok := n.links[*only]; ok {
-				outs = append(outs, outFrame{*only, f})
+				outs = append(outs, outFrame{key: *only, frame: f})
 			}
 			continue
 		}
@@ -912,6 +939,7 @@ func (n *Node) maintenance() {
 			}
 			outs := n.expireHandshakesLocked(now)
 			outs = append(outs, n.expireRoutesLocked(now)...)
+			outs = append(outs, n.expireDeliveriesLocked(now)...)
 			n.advanceOfflineLocked(now)
 			n.expireTransfersLocked(now)
 			n.mu.Unlock()
@@ -972,6 +1000,11 @@ func (h handler) LinkDown(t transport.Transport, id transport.LinkID) {
 		delete(p.proven, k)
 		if p.direct != nil && *p.direct == k {
 			p.direct = nil
+			for other, at := range p.heard { // still a neighbour, another way
+				if p.direct == nil || at.After(p.heard[*p.direct]) {
+					p.direct = &other
+				}
+			}
 		}
 	}
 	n.mu.Unlock()

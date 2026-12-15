@@ -140,7 +140,7 @@ func (n *Node) pingLocked(sess *noise.Session, ps pingSent) []outFrame {
 	}
 	outs := make([]outFrame, len(frames))
 	for i, f := range frames {
-		outs[i] = outFrame{ps.link, f}
+		outs[i] = outFrame{key: ps.link, frame: f}
 	}
 	return outs
 }
@@ -187,8 +187,8 @@ func (n *Node) handlePong(from PeerID, data []byte) {
 			p.proven = map[linkKey]linkProof{}
 		}
 		p.proven[ps.link] = linkProof{at: now, rtt: took}
-		if best, ok := p.provenLink(n.linksToLocked(p, nil), now); ok && best != ps.link {
-			return // a slower way: the other one is used
+		if best, ok := n.bestLinkLocked(p, n.linksToLocked(p, nil), now); ok && best != ps.link {
+			return // the other way is used
 		}
 		if name := ps.link.t.Name(); name != q.Transport {
 			*q = LinkQuality{Transport: name} // what was measured was another way

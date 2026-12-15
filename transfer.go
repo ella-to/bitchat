@@ -265,7 +265,7 @@ func (n *Node) pumpLocked(to PeerID, now time.Time) []outFrame {
 		if err != nil {
 			return outs
 		}
-		outs = append(outs, more...)
+		outs = append(outs, marked(more, to, t.offer.ID)...)
 	}
 	if t.resumed && !t.offered {
 		return outs
@@ -328,7 +328,10 @@ func (n *Node) bulkFramesLocked(to PeerID, sess *noise.Session, t protocol.Noise
 	if len(links) == 0 {
 		return n.directedFramesLocked(pkt, to, nil)
 	}
-	if k, ok := p.provenLink(links, now); ok {
+	if ts := n.outgoing[to]; n.routes.Mode != RouteKnown && len(ts) > 0 && ts[0].backoff > 1 {
+		links = n.allLinksLocked() // silence: where it was heard, it is no more
+	}
+	if k, ok := n.bestLinkLocked(p, links, now); ok {
 		links = []linkKey{k}
 	}
 	frames, err := n.encodeOwn(pkt)
@@ -338,7 +341,7 @@ func (n *Node) bulkFramesLocked(to PeerID, sess *noise.Session, t protocol.Noise
 	outs := make([]outFrame, 0, len(frames)*len(links))
 	for _, f := range frames {
 		for _, k := range links {
-			outs = append(outs, outFrame{k, f})
+			outs = append(outs, outFrame{key: k, frame: f})
 		}
 	}
 	return outs, nil

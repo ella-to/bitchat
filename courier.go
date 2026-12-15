@@ -133,7 +133,7 @@ func (n *Node) courierDepositLocked(to PeerID, t protocol.NoisePayloadType, data
 		}
 	}
 	n.log.Debug("courier deposit", "to", to, "bytes", len(payload))
-	return n.framesLocked(pkt)
+	return n.depositFramesLocked(pkt)
 }
 
 func (n *Node) handleCourier(pkt *protocol.Packet, frame []byte) {

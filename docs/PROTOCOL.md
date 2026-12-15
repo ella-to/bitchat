@@ -321,6 +321,12 @@ relay. Fragments inherit the route. If a routed private message gets no
 routing to that peer for 60 s; handshake retries always flood, on every
 link.
 
+Over which links a private message leaves its sender is the sender's choice:
+where the recipient was heard lately, everywhere, or one transport after the
+other while no `delivered` comes. It may therefore arrive several times, each
+time encrypted anew; the message ID tells (§7), and every copy is
+acknowledged.
+
 ## 11. Gossip sync
 
 Nodes keep recent broadcast frames (public, channel and group messages and
@@ -328,7 +334,9 @@ files, and the newest announce per sender) for the sync window (default 30
 minutes), up to 1000 items / 16 MiB, each **with the TTL it arrived with**
 (for reassembled packets, the TTL of their fragments). On every
 new link and every 30 s they send each neighbour a `requestSync` (TTL 1)
-whose payload is a Golomb-coded set of the frame IDs they hold:
+whose payload is a Golomb-coded set of the frame IDs they hold (to a new
+relay, without the announces of senders not heard there, so that its answer
+tells who is):
 
 ```
 version u8 (1) || P u8 (14) || N u32 (items) || K u32 (distinct values) || rice bits

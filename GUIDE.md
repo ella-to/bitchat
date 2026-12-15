@@ -108,6 +108,7 @@ for ev := range node.Events() {
 	case bitchat.PeerLeft:           // e.PeerID, e.TimedOut
 	case bitchat.PublicMessage:      // e.ID, e.From, e.Nickname, e.Text, e.Timestamp, e.Verified
 	case bitchat.PrivateMessage:     // e.ID, e.From, e.Nickname, e.Text, e.Timestamp
+	case bitchat.Sent:               // it left this device: e.MessageID, e.Transports
 	case bitchat.Delivered:          // e.PeerID, e.MessageID
 	case bitchat.ReadReceipt:        // e.PeerID, e.MessageID
 	case bitchat.FileReceived:       // e.File.Name, e.File.MIME, e.File.Content, e.Private
@@ -161,6 +162,27 @@ node.SetNickname("ali2")
 peer, err := bitchat.ParsePeerID("3099a72dc4793b3d")
 peer := event.From                   // or any event / PeerInfo
 ```
+
+### Which way messages go
+
+A peer may be in reach over Bluetooth, the local network and a relay or two.
+By default a message goes where the peer was heard lately. To be surer:
+
+```go
+node.SetRoutes(bitchat.Routes{Mode: bitchat.RouteEverywhere})   // every way at once
+
+node.SetRoutes(bitchat.Routes{                                  // one after the other
+	Mode:  bitchat.RouteInOrder,
+	Order: []string{"ble", "udp", "ws:wss://b.example/ws", "ws:wss://a.example/ws"},   // Transport.Name()
+})
+```
+
+In order, the next way is tried when no receipt came for 3 seconds, and all
+ways after the last. Either way, a message that stays without a receipt is at
+last left with couriers (below). The receiver shows one copy and acknowledges
+every one, so copies only cost traffic. `Sent` tells when a message really
+left, and over what; while there is no link, it does not come. Set it from the
+start with `Config.Routes`.
 
 ## Offline peers (couriers)
 
@@ -337,7 +359,12 @@ for _, p := range node.Peers() {
 }
 
 p, ok := node.Peer(peer)
+
+r := node.Reach()   // r.People online, r.By["ble"], r.By["ws:wss://…"], r.Further (through others)
 ```
+
+Relays are peers too (`protocol.CapRelay` in `p.Capabilities`), but no people: `Reach` leaves them out.
+Someone in reach over two transports counts for both in `By`, once in `People`.
 
 Verify a contact in person:
 
@@ -400,6 +427,7 @@ bitchat.Config{
 	SyncInterval:          30 * time.Second,   // negative disables sync
 	RekeyInterval:         10 * time.Minute,   // session key ratchet
 	SessionMaxAge:         24 * time.Hour,     // then a fresh handshake
+	Routes:                bitchat.Routes{},   // which way messages go
 	Courier:               false,              // store messages for offline peers
 	DisableCourier:        false,              // never send envelopes
 	RequireOfflineForwardSecrecy: false,       // true: offline messages only under ratcheting keys

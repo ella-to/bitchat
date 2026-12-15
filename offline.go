@@ -267,7 +267,7 @@ func (n *Node) sealedDepositLocked(to PeerID, c *contact, t protocol.NoisePayloa
 		}
 	}
 	n.log.Debug("courier deposit (forward secret)", "to", to, "bytes", len(pkt.Payload))
-	return n.framesLocked(pkt)
+	return n.depositFramesLocked(pkt)
 }
 
 // handleSealed stores a sealed envelope for someone else (couriers) or

@@ -86,7 +86,7 @@ func (n *Node) relay(pkt *protocol.Packet, frame []byte, ingress linkKey) {
 	var outs []outFrame
 	if len(pkt.Route) > 0 && pkt.Recipient != nil {
 		for _, k := range n.routedNextHopLocked(pkt, ingress) {
-			outs = append(outs, outFrame{k, out})
+			outs = append(outs, outFrame{key: k, frame: out})
 		}
 	} else {
 		outs = n.routeLocked(out, pkt.Recipient, &ingress)

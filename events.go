@@ -47,6 +47,16 @@ type PrivateMessage struct {
 	ViaCourier bool // delivered later by a store-and-forward courier
 }
 
+// Sent is emitted when a private message or file left this node (or the
+// first of it), over the named transports: first soon after it was sent, and
+// again when it goes other ways (Routes). One that has to wait, for a link or
+// for a session, is silent until then.
+type Sent struct {
+	PeerID     PeerID
+	MessageID  string
+	Transports []string
+}
+
 // Delivered is emitted when a peer acknowledges a private message.
 type Delivered struct {
 	PeerID    PeerID
@@ -209,6 +219,7 @@ func (PeerUpdated) isEvent()        {}
 func (PeerLeft) isEvent()           {}
 func (PublicMessage) isEvent()      {}
 func (PrivateMessage) isEvent()     {}
+func (Sent) isEvent()               {}
 func (Delivered) isEvent()          {}
 func (ReadReceipt) isEvent()        {}
 func (FileReceived) isEvent()       {}

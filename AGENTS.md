@@ -110,6 +110,8 @@ node.SendPrivateID(peer, id, text)           // resend with the SAME id if no De
 ```
 
 - Delivery is not guaranteed. Wait for `Delivered{MessageID}`; resend with the same ID. Receivers drop the duplicate and acknowledge again.
+- "Sent" in your UI is the `Sent` event, not the return of `SendPrivate`: without a link, the message waits here.
+- If a message must arrive whatever it costs, set `Routes{Mode: RouteEverywhere}`; if the user prefers some ways, `RouteInOrder`.
 - `PrivateMessage.ViaCourier == true`: it was sent while you were offline.
 - Events arrive in **arrival order, not send order**. Sort each conversation by `Timestamp` (the sender's clock, authenticated), then by arrival. A courier message can arrive hours late with an old timestamp: insert it where it belongs.
 - Dedupe in your database: private on `(From, ID)`, group on `(GroupID, From, ID)`, public and channel on `ID` (the same on every device).
