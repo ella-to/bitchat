@@ -27,6 +27,7 @@ const (
 	syncMaxRespItems  = 200
 	syncMaxRespBytes  = 256 * 1024
 	syncFirstReqDelay = 1500 * time.Millisecond
+	syncHubReqDelay   = 150 * time.Millisecond
 )
 
 type syncItem struct {
@@ -119,12 +120,18 @@ func (s *syncStore) removeLocked(id [16]byte, it *syncItem) {
 	}
 }
 
-func (s *syncStore) filter() *protocol.GCS {
+// filter describes what is stored, so that a neighbour sends the rest.
+// Announces of senders that leaveOut reports (nil: none) are left out, to
+// get them again.
+func (s *syncStore) filter(leaveOut func(PeerID) bool) *protocol.GCS {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.trimLocked()
 	ids := make([][16]byte, 0, len(s.items))
-	for id := range s.items {
+	for id, it := range s.items {
+		if leaveOut != nil && it.typ == protocol.TypeAnnounce && leaveOut(it.sender) {
+			continue
+		}
 		ids = append(ids, id)
 	}
 	return protocol.BuildGCS(ids, protocol.DefaultGCSP)
@@ -188,12 +195,28 @@ func (n *Node) requestSync(only *linkKey) {
 	if n.cfg.SyncInterval < 0 {
 		return
 	}
+	// A relay's answer also tells who is there: ask a new one for the
+	// announces of everyone not heard on it, also those known from elsewhere.
+	var leaveOut func(PeerID) bool
+	if only != nil {
+		n.mu.Lock()
+		if n.isHubLinkLocked(*only) {
+			here := map[PeerID]bool{}
+			for id, p := range n.peers {
+				if _, ok := p.heard[*only]; ok {
+					here[id] = true
+				}
+			}
+			leaveOut = func(id PeerID) bool { return id != n.me && !here[id] }
+		}
+		n.mu.Unlock()
+	}
 	pkt := &protocol.Packet{
 		Type:      protocol.TypeRequestSync,
 		TTL:       1,
 		Timestamp: nowMillis(),
 		Sender:    n.curAddr(),
-		Payload:   n.syncs.filter().Encode(),
+		Payload:   n.syncs.filter(leaveOut).Encode(),
 	}
 	frames, err := n.encodeOwn(pkt)
 	if err != nil {
@@ -206,7 +229,7 @@ func (n *Node) requestSync(only *linkKey) {
 			continue
 		}
 		for _, f := range frames {
-			outs = append(outs, outFrame{k, f})
+			outs = append(outs, outFrame{key: k, frame: f})
 		}
 	}
 	n.mu.Unlock()
@@ -233,7 +256,7 @@ func (n *Node) handleRequestSync(pkt *protocol.Packet, ingress linkKey) {
 	var outs []outFrame
 	for _, frame := range n.syncs.missing(g, n.cfg.Transparent) {
 		for _, f := range n.syncDataFrames(frame) {
-			outs = append(outs, outFrame{ingress, f})
+			outs = append(outs, outFrame{key: ingress, frame: f})
 		}
 	}
 	if len(outs) > 0 {
@@ -290,6 +313,9 @@ func (n *Node) handleSyncData(pkt *protocol.Packet, ingress linkKey) {
 		return
 	}
 	now := time.Now()
+	if inner.Type == protocol.TypeAnnounce && now.Sub(time.UnixMilli(int64(inner.Timestamp))) <= n.cfg.PeerTimeout {
+		n.heard(inner, ingress, now) // a relay passes it on as it came: its sender is there
+	}
 	if !n.seen.add(protocol.FrameID(frame), now) || n.isOwnAddr(inner.Sender) || !n.timestampOK(inner.Timestamp, now) {
 		return
 	}
@@ -315,7 +341,13 @@ func (n *Node) scheduleLinkSync(k linkKey) {
 	if n.cfg.SyncInterval < 0 {
 		return
 	}
-	d := syncFirstReqDelay + time.Duration(mrand.N(500))*time.Millisecond
+	d := syncFirstReqDelay
+	n.mu.Lock()
+	if n.isHubLinkLocked(k) {
+		d = syncHubReqDelay // who is online is behind the answer, and it is one link
+	}
+	n.mu.Unlock()
+	d += time.Duration(mrand.N(int64(d / 3)))
 	time.AfterFunc(d, func() {
 		select {
 		case <-n.stop:
