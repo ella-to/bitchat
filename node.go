@@ -95,6 +95,11 @@ type Config struct {
 	// they talk to peers that do not sign (privacy mode, or
 	// DisableMessageSigning).
 	RejectUnsigned bool
+	// PrivateOnly refuses what others post in public (public messages,
+	// channels, files and voice): it is not delivered, relayed, kept or
+	// served. For apps and relays that carry only end-to-end encrypted
+	// messages. Announces, sessions, envelopes and groups go on as usual.
+	PrivateOnly bool
 	// MaxFrameSize: frames larger than this are fragmented (default
 	// protocol.DefaultFrameSize).
 	MaxFrameSize int

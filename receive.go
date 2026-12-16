@@ -38,6 +38,9 @@ func (n *Node) receive(ingress linkKey, frame []byte) {
 	if n.isOwnAddr(pkt.Sender) {
 		return // our own packet echoed back
 	}
+	if n.refused(pkt) {
+		return
+	}
 	if !n.timestampOK(pkt.Timestamp, now) {
 		n.reject(pkt.Type, pkt.Sender, "too old, or dated in the future")
 		return
@@ -46,6 +49,28 @@ func (n *Node) receive(ingress linkKey, frame []byte) {
 
 	n.handle(pkt, ingress, pkt.TTL, frame)
 	n.relay(pkt, frame, ingress)
+}
+
+// refused reports whether a packet is, or is a piece of, something public
+// that a PrivateOnly node has nothing to do with.
+func (n *Node) refused(pkt *protocol.Packet) bool {
+	if !n.cfg.PrivateOnly {
+		return false
+	}
+	t := pkt.Type
+	if t == protocol.TypeFragment {
+		f, err := protocol.DecodeFragment(pkt.Payload)
+		if err != nil {
+			return true
+		}
+		t = f.OriginalType
+	}
+	switch t {
+	case protocol.TypeMessage, protocol.TypeFileTransfer, protocol.TypeVoiceFrame,
+		protocol.TypeChannelMessage, protocol.TypeChannelFile:
+		return true
+	}
+	return false
 }
 
 // timestampOK accepts packets up to MaxClockSkew in the future and up to

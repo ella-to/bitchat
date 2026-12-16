@@ -420,6 +420,7 @@ bitchat.Config{
 	PeerTimeout:           90 * time.Second,
 	DisableMessageSigning: false,              // true saves 3.3 KB per public message
 	RejectUnsigned:        false,              // true drops broadcasts without a valid signature
+	PrivateOnly:           false,              // true refuses public messages, channels and files: not shown, relayed or kept
 	MaxFrameSize:          512,                // bigger frames are fragmented
 	RelayJitter:           80 * time.Millisecond,
 	HandshakeTimeout:      30 * time.Second,

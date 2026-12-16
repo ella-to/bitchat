@@ -309,7 +309,7 @@ func (n *Node) handleSyncData(pkt *protocol.Packet, ingress linkKey) {
 	case protocol.TypeSyncData, protocol.TypeRequestSync, protocol.TypeFragment:
 		return
 	}
-	if !syncable(inner.Type) || inner.Recipient != nil {
+	if !syncable(inner.Type) || inner.Recipient != nil || n.refused(inner) {
 		return
 	}
 	now := time.Now()

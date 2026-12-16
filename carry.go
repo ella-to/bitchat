@@ -88,7 +88,7 @@ func (n *Node) ImportCarried(b []byte) error {
 	}
 	for _, frame := range in.Sync {
 		pkt, err := protocol.Decode(frame)
-		if err != nil || !syncable(pkt.Type) || pkt.Recipient != nil || !n.timestampOK(pkt.Timestamp, now) {
+		if err != nil || !syncable(pkt.Type) || pkt.Recipient != nil || n.refused(pkt) || !n.timestampOK(pkt.Timestamp, now) {
 			continue
 		}
 		n.seen.add(protocol.FrameID(frame), now)
